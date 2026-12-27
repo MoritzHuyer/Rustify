@@ -125,6 +125,16 @@ pub fn history_file() -> PathBuf {
     data_dir().join("verlauf.txt")
 }
 
+/// Was gefallen hat und was übersprungen wurde
+pub fn taste_file() -> PathBuf {
+    data_dir().join("geschmack.txt")
+}
+
+/// Die heutigen Vorschläge
+pub fn picks_file() -> PathBuf {
+    data_dir().join("entdecken.json")
+}
+
 /// Eigene Listen und Gesperrtes
 pub fn library_file() -> PathBuf {
     data_dir().join("sammlung.json")
@@ -149,6 +159,8 @@ pub struct Prefs {
     /// Am Ende einer Liste mit ähnlichen Titeln weitermachen
     pub endless: bool,
     pub history: bool,
+    /// Von selbst nach neuen Versionen suchen und sie beim nächsten Start einspielen
+    pub updates: bool,
     /// Beim Schließen neben der Uhr weiterlaufen
     pub background: bool,
     /// Größe des Fensters beim letzten Mal
@@ -169,6 +181,7 @@ impl Default for Prefs {
             resume: true,
             endless: true,
             history: true,
+            updates: true,
             background: false,
             size: None,
             maximized: false,
@@ -212,6 +225,7 @@ impl Prefs {
             resume: yes("weiterhoeren", normal.resume),
             endless: yes("endlos", normal.endless),
             history: yes("verlauf", normal.history),
+            updates: yes("updates", normal.updates),
             background: yes("hintergrund", normal.background),
             size: match (number(&value["breite"]), number(&value["hoehe"])) {
                 (Some(width), Some(height)) if width >= 300.0 && height >= 200.0 => {
@@ -233,6 +247,7 @@ impl Prefs {
             "weiterhoeren": self.resume,
             "endlos": self.endless,
             "verlauf": self.history,
+            "updates": self.updates,
             "hintergrund": self.background,
             "breite": self.size.map(|size| size[0]),
             "hoehe": self.size.map(|size| size[1]),
@@ -276,6 +291,7 @@ mod tests {
             resume: false,
             endless: false,
             history: false,
+            updates: false,
             background: true,
             size: Some([900.0, 600.0]),
             maximized: true,

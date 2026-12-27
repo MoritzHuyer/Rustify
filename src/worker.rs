@@ -28,10 +28,12 @@ use crate::{
     catalog::Catalog,
     history,
     library::Blocked,
-    model::{ArtistInfo, Card, Lyrics, Named, Page, PlayerState, Route, Sleep, Track},
+    model::{ArtistInfo, Card, Lyrics, Mix, Named, Page, PlayerState, Route, Sleep, Track},
     playback::{NO_TRACKS, Playback},
     settings,
     soloist::{self, Item, Message, Request, Sound, Status, command_with},
+    taste::{self, Reaction},
+    update,
 };
 
 const CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
@@ -76,6 +78,10 @@ pub enum Command {
     NeedLyrics(String),
     /// Herz bei Spotify setzen oder entfernen
     Like(String, bool),
+    /// Dieser Vorschlag gefällt nicht
+    Dismiss(String),
+    /// Andere Vorschläge für die Seite "Discover"
+    NewPicks,
     Sleep(Sleep),
     /// Was ab jetzt übersprungen wird
     Block(Blocked),
@@ -95,6 +101,8 @@ pub enum Command {
     CycleRepeat,
     /// Einrichtung von Soloist (Schlüssel, Download, Neustart)
     Sound(Request),
+    /// Nach einer neuen Version suchen. `true`: auf Knopfdruck, dann werden auch Fehler gezeigt
+    CheckUpdate(bool),
 }
 
 pub enum Event {
@@ -117,6 +125,7 @@ pub enum Event {
     /// Das Herz ließ sich nicht ändern
     LikeFailed(String, bool, String),
     Go(Route),
+    Update(update::State),
     Sound(Sound),
     /// Lautstärke wurde in einer anderen Spotify-App geändert
     Volume(f32),
@@ -178,6 +187,9 @@ struct Listening {
     since: Instant,
 }
 
+/// Erst startet Rustify in Ruhe, dann wird nach einer neuen Version gesucht.
+const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(15);
+const UPDATE_CHECK: Duration = Duration::from_secs(60 * 60);
 /// So viele der nächsten Titel zeigt die Warteschlange.
 const UPCOMING: usize = 100;
 /// So weit voraus wird nach gesperrten Künstlern gesucht.
@@ -193,6 +205,8 @@ struct Worker {
     http: reqwest::Client,
     image_slots: Arc<Semaphore>,
     liking: Arc<tokio::sync::Mutex<()>>,
+    /// Immer nur eine Suche nach Updates auf einmal
+    updating: Arc<tokio::sync::Mutex<()>>,
     session: Option<Session>,
     catalog: Option<Catalog>,
     soloist: UnboundedSender<Request>,
@@ -249,6 +263,7 @@ async fn run(
         http,
         image_slots: Arc::new(Semaphore::new(8)),
         liking: Arc::default(),
+        updating: Arc::default(),
         session: None,
         catalog: None,
         soloist,
@@ -272,6 +287,9 @@ async fn run(
     };
     let mut connection_check = tokio::time::interval(Duration::from_secs(5));
     connection_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let first = tokio::time::Instant::now() + FIRST_UPDATE_CHECK;
+    let mut update_check = tokio::time::interval_at(first, UPDATE_CHECK);
+    update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     if settings::load_login().is_some() {
         worker.restore();
@@ -301,6 +319,11 @@ async fn run(
                 worker.sync().await;
             }
             _ = connection_check.tick() => worker.reconnect_if_lost(),
+            _ = update_check.tick() => {
+                if settings::Prefs::load().updates {
+                    worker.check_update(false);
+                }
+            }
             Some((login, result)) = finished_logins.recv() => {
                 if login == worker.login {
                     worker.on_login(result).await;
@@ -456,6 +479,9 @@ impl Worker {
             }
             Command::Logout => self.logout(),
             Command::Open(route) => return self.open(route),
+            Command::NewPicks => return self.new_picks(),
+            Command::CheckUpdate(by_hand) => return self.check_update(by_hand),
+            Command::Dismiss(id) => self.dismiss(&id),
             Command::NeedTracks(ids) => return self.load_tracks(ids),
             Command::NeedImage(url, large) => return self.load_image(url, large),
             Command::NeedArtist(artist) => return self.load_artist(artist),
@@ -594,7 +620,11 @@ impl Worker {
         self.rejected = false;
         match &mut self.catalog {
             Some(catalog) => catalog.set_session(session.clone()),
-            None => self.catalog = Some(Catalog::new(session.clone())),
+            None => {
+                let catalog = Catalog::new(session.clone());
+                catalog.set_blocked(self.blocked.clone());
+                self.catalog = Some(catalog);
+            }
         }
         self.session = Some(session);
         if !self.has_playlists.load(Ordering::Relaxed) {
@@ -652,6 +682,54 @@ impl Worker {
                 Err(message) => ui.send(Event::PageFailed(route, message)),
             }
         });
+    }
+
+    fn check_update(&self, by_hand: bool) {
+        let (http, ui, updating) = (self.http.clone(), self.ui.clone(), self.updating.clone());
+        if by_hand {
+            ui.send(Event::Update(update::State::Checking));
+        }
+        tokio::spawn(async move {
+            // Läuft schon eine Suche, wartet diese hier kurz und findet dann alles fertig vor.
+            let _turn = updating.lock().await;
+            let state = update::check(&http, |state| ui.send(Event::Update(state))).await;
+            ui.send(Event::Update(match state {
+                update::State::Failed(message) if !by_hand => {
+                    log::warn!("Update: {message}");
+                    update::State::Idle
+                }
+                state => state,
+            }));
+        });
+    }
+
+    fn new_picks(&self) {
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        let ui = self.ui.clone();
+        tokio::spawn(async move {
+            match catalog.discover(true).await {
+                Ok(page) => ui.send(Event::Page(Box::new(page))),
+                Err(message) => ui.send(Event::PageFailed(Route::Mix(Mix::Discover), message)),
+            }
+        });
+    }
+
+    /// Merkt sich, dass ein Vorschlag nicht passt, und spielt ihn nicht mehr.
+    fn dismiss(&mut self, id: &str) {
+        taste::add(id, Reaction::Rejected);
+        let queue = &mut self.playback.queue;
+        let place = queue
+            .upcoming(usize::MAX)
+            .iter()
+            .position(|next| next == id);
+        if let Some(place) = place {
+            queue.remove(place, id);
+        }
+        if self.playback.current_id() == Some(id) && !self.playback.paused {
+            self.playback.next(Instant::now());
+        }
     }
 
     /// Lädt eine Seite und macht dann etwas mit ihren Titeln.
@@ -853,6 +931,9 @@ impl Worker {
             None => false,
         };
         self.playback.queue.blocked = blocked.tracks.iter().cloned().collect();
+        if let Some(catalog) = &self.catalog {
+            catalog.set_blocked(blocked.clone());
+        }
         self.blocked = blocked;
         self.checking.clear();
         // Läuft gerade etwas, das eben gesperrt wurde, geht es gleich weiter.
@@ -936,7 +1017,7 @@ impl Worker {
         self.extended = Some(last.clone());
         let (catalog, commands) = (catalog.clone(), self.commands.clone());
         tokio::spawn(async move {
-            if let Ok(mut tracks) = catalog.similar(last.clone()).await {
+            if let Ok(mut tracks) = catalog.go_on(&last).await {
                 tracks.retain(|id| *id != last);
                 tracks.truncate(EXTEND_BY);
                 let _ = commands.send(Command::Extend(last, tracks));
@@ -1054,9 +1135,15 @@ impl Worker {
             if let Some(old) = self.listening.take() {
                 // Mehr als die Länge des Titels kann es nicht sein, z. B. nach Standby.
                 let ms = old.heard.as_millis().min(old.duration_ms.into()) as u32;
-                if ms >= history::MIN_MS && settings::Prefs::load().history {
-                    history::add(&old.id, ms);
-                    self.playback.queue.heard.insert(old.id, history::now());
+                if settings::Prefs::load().history {
+                    let reaction = Reaction::from_listening(ms, old.duration_ms, track.is_some());
+                    if let Some(reaction) = reaction {
+                        taste::add(&old.id, reaction);
+                    }
+                    if ms >= history::MIN_MS {
+                        history::add(&old.id, ms);
+                        self.playback.queue.heard.insert(old.id, history::now());
+                    }
                 }
             }
             self.listening = track.map(|track| Listening {

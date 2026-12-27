@@ -51,6 +51,7 @@ impl Start {
 /// Nach dem Abmelden soll nichts vom alten Konto übrig sein.
 pub fn forget() {
     let _ = fs::remove_file(start_file());
+    let _ = fs::remove_file(settings::picks_file());
     let _ = fs::remove_dir_all(cover_dir());
 }
 

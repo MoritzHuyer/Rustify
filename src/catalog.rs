@@ -24,12 +24,14 @@ use reqwest::{
 };
 
 use crate::{
+    discover::Discovery,
     history,
     library::Blocked,
     model::{
         ArtistInfo, Card, Lyrics, Mix, Named, Page, Period, Route, Section, Track, plural,
         plural_titles,
     },
+    taste::song_name,
 };
 
 const BATCH: usize = 100;
@@ -49,6 +51,7 @@ type TrackCache = Arc<Mutex<HashMap<String, Arc<Track>>>>;
 pub struct Catalog {
     session: Session,
     tracks: TrackCache,
+    pub(crate) discovery: Arc<Discovery>,
 }
 
 impl Catalog {
@@ -56,6 +59,7 @@ impl Catalog {
         Self {
             session,
             tracks: TrackCache::default(),
+            discovery: Arc::default(),
         }
     }
 
@@ -70,6 +74,7 @@ impl Catalog {
             Route::Liked => self.liked(route).await,
             Route::News => self.news().await,
             Route::Stats(period) => self.stats(period).await,
+            Route::Mix(Mix::Discover) => self.discover(false).await,
             Route::Mix(mix) => self.mix(mix).await,
             Route::Own(_) | Route::Blocked | Route::Settings => {
                 Err("This page only exists in the window.".into())
@@ -413,16 +418,11 @@ impl Catalog {
                 random.shuffle(&mut lists);
                 take_turns(lists)
             }
-            Mix::Discover => {
-                known.extend(plays.iter().map(|play| play.id.clone()));
-                let mut seeds = liked[..liked.len().min(MIX)].to_vec();
-                random.shuffle(&mut seeds);
-                seeds.truncate(6);
-                take_turns(self.similar_lists(seeds).await)
-            }
+            // Hat eine eigene Seite (siehe `discover.rs`)
+            Mix::Discover => Vec::new(),
         };
 
-        let ids: Vec<String> = if !matches!(mix, Mix::Discover | Mix::Gems) {
+        let ids: Vec<String> = if !matches!(mix, Mix::Gems) {
             ids.into_iter().take(MIX).collect()
         } else {
             // Schon gespeicherte Titel auch dann auslassen, wenn es eine andere Fassung ist.
@@ -788,7 +788,7 @@ impl Catalog {
         self.tracks(&first).await.ok()?.first()?.cover.clone()
     }
 
-    async fn artist_cards(&self, artists: &[Named], limit: usize) -> Result<Vec<Card>, String> {
+    pub async fn artist_cards(&self, artists: &[Named], limit: usize) -> Result<Vec<Card>, String> {
         let artists = &artists[..artists.len().min(limit)];
         let loaded = self.load_artists(artists).await?;
         Ok(artists
@@ -1113,17 +1113,6 @@ fn take_turns(lists: Vec<Vec<String>>) -> Vec<String> {
         .filter(|id| seen.insert(id.as_str()))
         .cloned()
         .collect()
-}
-
-/// Gleicher Name und gleicher Künstler gelten als derselbe Song.
-fn song_name(track: &Track) -> String {
-    let artist = track
-        .artists
-        .first()
-        .map_or("", |artist| artist.name.as_str());
-    let name = track.name.split(" - ").next().unwrap_or_default();
-    let name = name.split(" (").next().unwrap_or_default();
-    format!("{artist}\n{name}").to_lowercase()
 }
 
 fn album_cards(tracks: &[Arc<Track>], limit: usize) -> Vec<Card> {

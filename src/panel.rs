@@ -10,7 +10,7 @@ use eframe::egui::{self, Align, Color32, Rect, Sense, Ui, Vec2, pos2, vec2};
 use crate::{
     brand,
     icons::Icon,
-    model::{Lyrics, Route, Sleep, Track},
+    model::{Lyrics, Mix, Route, Sleep, Track},
     song::wake_for_next_line,
     ui::{Action, HOVER, TEXT, View, WEAK, accent, draw_text, icon_button, slider, strong, weak},
     worker::Command,
@@ -378,6 +378,9 @@ impl View<'_> {
             self.go(Route::Album(track.album.id.clone()));
         }
         ui.separator();
+        if *route == Route::Mix(Mix::Discover) && ui.button("Not for me").clicked() {
+            self.actions.push(Action::Dismiss(track.id.clone()));
+        }
         let blocked = &self.library.blocked;
         let label = if blocked.has_track(&track.id) {
             "Unblock song"

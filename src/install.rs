@@ -13,11 +13,12 @@ use std::{
 use eframe::egui::{self, RichText, vec2};
 use windows_registry::CURRENT_USER;
 
-use crate::{desktop, settings, single, ui};
+use crate::{desktop, settings, single, ui, update};
 
 const UNINSTALL_LIST: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const UNINSTALL: &str = "--entfernen";
 const SETUP: &str = "--einrichten";
+const UPDATE: &str = "--aktualisieren";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Name in Startmenü und App-Liste. Beim Testen ein anderer, damit nichts durcheinanderkommt.
@@ -68,6 +69,26 @@ pub fn open_setup() -> std::io::Result<()> {
         .arg(SETUP)
         .spawn()
         .map(|_| ())
+}
+
+/// Startet ein bereitliegendes Update. Es beendet Rustify, ersetzt es und öffnet es wieder.
+/// `Ok(false)`: Es liegt keins bereit.
+pub fn start_update(hidden: bool) -> std::io::Result<bool> {
+    let Some(program) = update::take_ready() else {
+        return Ok(false);
+    };
+    let background = hidden.then_some(desktop::IN_BACKGROUND);
+    let mut command = Command::new(program);
+    command.arg(UPDATE).args(background).spawn().map(|_| true)
+}
+
+/// Läuft in der neuen Fassung, ganz ohne Fenster.
+fn run_update() {
+    let result = install(false);
+    update::save_result(&result);
+    // Auch wenn es nicht geklappt hat, soll Rustify wieder da sein.
+    let background = std::env::args().skip(2);
+    let _ = Command::new(program()).args(background).spawn();
 }
 
 // ---------- Die eigentliche Arbeit ----------
@@ -199,6 +220,10 @@ struct Window {
 /// Soll statt des Players das Setup gezeigt werden? Dann läuft es hier komplett durch.
 pub fn run_if_asked() -> Option<eframe::Result> {
     let argument = std::env::args().nth(1).unwrap_or_default();
+    if argument == UPDATE {
+        run_update();
+        return Some(Ok(()));
+    }
     let exe = std::env::current_exe().ok()?;
     let is_setup_file = exe
         .file_stem()

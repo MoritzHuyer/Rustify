@@ -1,6 +1,6 @@
 //! Die Daten, die zwischen Hintergrund und Fenster ausgetauscht werden.
 
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -218,6 +218,9 @@ pub struct Page {
     pub before: Vec<Section>,
     pub tracks_title: String,
     pub tracks: Arc<Vec<String>>,
+    /// Warum ein Titel vorgeschlagen wird (Titelnummer und eigene Künstler, die dazu passen)
+    #[serde(default)]
+    pub notes: HashMap<String, String>,
     /// Wird nach `tracks` weitergespielt, aber nicht angezeigt
     pub more_tracks: Vec<String>,
     /// Abschnitte unter der Titelliste
@@ -240,6 +243,7 @@ impl Page {
             before: Vec::new(),
             tracks_title: String::new(),
             tracks: Arc::default(),
+            notes: HashMap::new(),
             more_tracks: Vec::new(),
             after: Vec::new(),
             about: String::new(),
@@ -256,6 +260,7 @@ impl Page {
         std::iter::once(self.title.as_str())
             .chain(self.artists.iter().map(|artist| artist.name.as_str()))
             .chain(cards.flat_map(|card| [card.title.as_str(), card.subtitle.as_str()]))
+            .chain(self.notes.values().map(String::as_str))
             .chain(std::iter::once(self.about.as_str()))
     }
 

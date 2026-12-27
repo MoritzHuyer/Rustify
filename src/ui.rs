@@ -21,7 +21,9 @@ use crate::{
     history,
     icons::Icon,
     library::{Library, OwnList},
-    model::{Card, Named, Page, Period, PlayerState, Repeat, Route, Sleep, Track, plural_titles},
+    model::{
+        Card, Mix, Named, Page, Period, PlayerState, Repeat, Route, Sleep, Track, plural_titles,
+    },
     panel::{Panel, sleep_hint},
     titlebar,
     worker::Command,
@@ -94,6 +96,10 @@ pub enum Action {
     /// Zwischen großem Fenster und Mini-Player wechseln
     /// Herz setzen oder entfernen
     Like(String, bool),
+    /// Dieser Vorschlag gefällt nicht
+    Dismiss(String),
+    /// Andere Vorschläge holen
+    NewPicks,
     ToggleMini,
     /// Vollbild mit großem Cover und Songtext
     ToggleFull,
@@ -643,6 +649,9 @@ impl View<'_> {
                 buttons.push(("Delete", Action::DeleteList(id.clone())));
             }
             Route::Mix(_) | Route::Playlist(_) if !page.tracks.is_empty() => {
+                if page.route == Route::Mix(Mix::Discover) {
+                    buttons.push(("New picks", Action::NewPicks));
+                }
                 buttons.push((
                     "Save as local playlist",
                     Action::SaveAsList(page.tracks.clone()),
@@ -917,7 +926,16 @@ impl View<'_> {
         draw_text(ui, pos2(left, rect.top() + 9.0), width, title);
         let line = pos2(left, rect.top() + 29.0);
         self.artist_links(ui, id.with("kuenstler"), line, width, &track.artists, 12.5);
-        if show_album {
+        if let Some(note) = page.notes.get(&track.id) {
+            if show_album {
+                let top = pos2(title_end, rect.top() + 18.0);
+                draw_text(ui, top, right - title_end - 26.0, weak(note, 13.0));
+            }
+            if hovered {
+                let center = pos2(rect.right() - 107.0, rect.center().y);
+                self.dismiss(ui, id.with("weg"), center, &track.id);
+            }
+        } else if show_album {
             self.link(
                 ui,
                 id.with("album"),
@@ -961,6 +979,23 @@ impl View<'_> {
             }
         }
         response.context_menu(|ui| self.track_menu(ui, &track, &page.route));
+    }
+
+    /// Knopf, der einen Vorschlag ablehnt
+    fn dismiss(&mut self, ui: &Ui, id: Id, center: egui::Pos2, track: &str) {
+        let response = ui
+            .interact(brand::square(center, 28.0), id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Not for me");
+        let color = if response.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_white_alpha(150)
+        };
+        Icon::Close.paint(ui.painter(), center, 14.0, color);
+        if response.clicked() {
+            self.actions.push(Action::Dismiss(track.into()));
+        }
     }
 
     /// Herz-Knopf für einen Titel. `color`: Farbe, wenn er schon eins hat.
@@ -1227,9 +1262,10 @@ impl View<'_> {
 }
 
 /// Die festen Seiten in der Seitenleiste
-fn places() -> [(Icon, &'static str, Route); 4] {
+fn places() -> [(Icon, &'static str, Route); 5] {
     [
         (Icon::Home, "Home", Route::Home),
+        (Icon::Compass, "Discover", Route::Mix(Mix::Discover)),
         (Icon::Record, "New releases", Route::News),
         (Icon::Heart, "Liked Songs", Route::Liked),
         (Icon::Chart, "Recap", Route::Stats(Period::Month)),
@@ -1391,7 +1427,12 @@ fn track_columns(ui: &mut Ui, page: &Page) {
     text(rect.left() + 24.0, Align2::CENTER_CENTER, "#");
     text(left, Align2::LEFT_CENTER, "Title");
     if !is_album && rect.width() > 560.0 {
-        text(left + (right - left) * 0.58, Align2::LEFT_CENTER, "Album");
+        let label = if page.notes.is_empty() {
+            "Album"
+        } else {
+            "Because you like"
+        };
+        text(left + (right - left) * 0.58, Align2::LEFT_CENTER, label);
     }
     text(rect.right() - 14.0, Align2::RIGHT_CENTER, "Time");
     ui.painter().hline(

@@ -15,6 +15,9 @@ while it sits idle.
 ## Features
 
 - **Home that changes** with the time of day, your recent music, daily mixes and new releases from your artists
+- **Discover**: 40 new songs a day that fit your taste. It learns from your likes, from what you
+  finish and what you skip, tells you why it picked a song, and all of that is worked out on your PC
+- **Updates itself**: looks for new versions every hour, checks the download and installs it at the next start
 - **A logo that listens**: its bars are an equalizer for the song that is playing
 - **Song panel** with cover, synced lyrics, queue and similar artists
 - **Full screen** with a large cover and lyrics, and a **mini player** that stays on top
@@ -57,6 +60,8 @@ The complete list is in the settings.
 
 | Part | Files |
 | --- | --- |
+| Discover and what it learns | `src/discover.rs`, `src/taste.rs` |
+| Setup and updates (`release.ps1` makes a new version) | `src/install.rs`, `src/update.rs` |
 | Window, title bar, icons and logo | `src/main.rs`, `src/titlebar.rs`, `src/icons.rs`, `src/brand.rs`, `src/meter.rs` |
 | Pages, song panel, player bar | `src/ui.rs`, `src/song.rs`, `src/panel.rs` |
 | Looking up music (via [librespot](https://github.com/librespot-org/librespot)) | `src/catalog.rs` |

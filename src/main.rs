@@ -11,6 +11,7 @@ mod charts;
 mod covers;
 mod desktop;
 mod dialogs;
+mod discover;
 mod filter;
 mod fonts;
 mod history;
@@ -33,8 +34,10 @@ mod setup;
 mod single;
 mod soloist;
 mod song;
+mod taste;
 mod titlebar;
 mod ui;
+mod update;
 mod worker;
 
 use std::{
@@ -51,7 +54,7 @@ use filter::Filter;
 use fonts::Fonts;
 use icons::Icon;
 use library::Library;
-use model::{ArtistInfo, Card, Page, PlayerState, Route, Track, plural_titles};
+use model::{ArtistInfo, Card, Mix, Page, PlayerState, Route, Track, plural_titles};
 use panel::{LyricsView, Panel};
 use recent::Recent;
 use settings::Prefs;
@@ -95,6 +98,14 @@ fn main() -> Result<(), eframe::Error> {
     words.retain(|word| word != desktop::IN_BACKGROUND);
     let search = words.join(" ");
     let prefs = Prefs::load();
+    // Ein fertig geladenes Update kommt vor dem Öffnen dran, dann stört es niemanden.
+    if prefs.updates
+        && install::is_installed_copy()
+        && install::start_update(hidden).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    std::thread::spawn(update::tidy);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rustify")
@@ -181,6 +192,7 @@ struct App {
     min_size_zoom: f32,
 
     setup: Setup,
+    update: update::State,
     player: PlayerState,
     player_since: Instant,
     seek_drag: Option<f32>,
@@ -234,13 +246,22 @@ impl App {
         if let Some(home) = &start.home {
             pages.insert(Route::Home, Ok(Rc::new(home.clone())));
         }
+        let (notice, error) = match update::take_result() {
+            Some(Ok(())) => {
+                let text = format!("Rustify is now version {}.", env!("CARGO_PKG_VERSION"));
+                (Some(text), None)
+            }
+            Some(Err(message)) => (None, Some(format!("The update didn't work. {message}"))),
+            None => (None, None),
+        };
+        let now = |text| (text, Instant::now());
         Self {
             covers: Covers::new(commands.clone()),
             commands,
             events,
             login: Login::Connecting,
-            error: None,
-            notice: None,
+            error: error.map(now),
+            notice: notice.map(now),
             query: search,
             typed: None,
             last_search: None,
@@ -278,6 +299,7 @@ impl App {
             mini: None,
             min_size_zoom: 1.0,
             setup: Setup::default(),
+            update: update::State::default(),
             player: PlayerState::default(),
             player_since: Instant::now(),
             seek_drag: None,
@@ -385,6 +407,7 @@ impl App {
                 }
                 Event::Go(route) => self.go(route),
                 Event::Sound(sound) => self.setup.update(sound),
+                Event::Update(state) => self.update_changed(state),
                 Event::Volume(volume) => {
                     self.volume = volume;
                     self.volume_changed = Some(Instant::now());
@@ -602,6 +625,40 @@ impl App {
         });
     }
 
+    fn update_changed(&mut self, state: update::State) {
+        use update::State;
+        // Was bereitliegt, bleibt bereit, auch wenn die nächste Suche nichts findet.
+        let is_ready = matches!(self.update, State::Ready(_));
+        if is_ready && !matches!(state, State::Ready(_) | State::Downloading(_)) {
+            return;
+        }
+        // Die stille Suche soll keine Antwort auf einen Knopfdruck wegwischen.
+        if state == State::Idle && !matches!(self.update, State::Downloading(_)) {
+            return;
+        }
+        if let State::Ready(version) = &state
+            && !is_ready
+        {
+            self.notify(format!("Rustify {version} is ready to install."));
+        }
+        self.update = state;
+    }
+
+    /// Schließt Rustify, spielt das Update ein und öffnet es wieder.
+    pub(crate) fn install_update(&mut self) {
+        match install::start_update(false) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.update = update::State::Checking;
+                self.send(Command::CheckUpdate(true));
+            }
+            Err(error) => {
+                self.update = update::State::Idle;
+                self.show_message(format!("Couldn't start the update: {error}"));
+            }
+        }
+    }
+
     fn notify(&mut self, message: String) {
         self.notice = Some((message, Instant::now()));
     }
@@ -649,7 +706,7 @@ impl App {
                 self.library.delete(&id);
                 self.library_changed(ctx);
             }
-            Some(Dialog::ClearHistory) => match history::clear() {
+            Some(Dialog::ClearHistory) => match history::clear().and_then(|()| taste::clear()) {
                 Ok(()) => {
                     self.recent.clear();
                     self.notify("Your listening history is deleted.".into());
@@ -970,6 +1027,15 @@ impl App {
             if titlebar::tool(ui, Icon::Faders, "Settings (Ctrl + ,)", true).clicked() {
                 actions.push(Action::Go(Route::Settings));
             }
+            if let update::State::Ready(version) = &self.update {
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+                let hint = format!("Rustify closes, installs version {version} and opens again");
+                let button = ui.button("Update").on_hover_text(hint);
+                titlebar::control(button.rect);
+                if button.clicked() {
+                    self.install_update();
+                }
+            }
             if self.offline {
                 ui.weak("Offline");
             }
@@ -1265,6 +1331,18 @@ impl App {
                     "Removed from Liked Songs.".into()
                 });
                 self.send(Command::Like(id, on));
+            }
+            Action::Dismiss(id) => {
+                if let Some(Ok(page)) = self.pages.get_mut(&Route::Mix(Mix::Discover)) {
+                    let page = Rc::make_mut(page);
+                    Arc::make_mut(&mut page.tracks).retain(|other| *other != id);
+                }
+                self.notify("Got it. You'll see less like this.".into());
+                self.send(Command::Dismiss(id));
+            }
+            Action::NewPicks => {
+                self.pages.remove(&Route::Mix(Mix::Discover));
+                self.send(Command::NewPicks);
             }
             Action::NewList(tracks) => {
                 self.dialog = Some(Dialog::Create {

@@ -8,6 +8,7 @@ use eframe::egui::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Home,
+    Compass,
     Record,
     Heart,
     /// Noch ohne Herz: nur der Umriss
@@ -153,6 +154,16 @@ impl Icon {
                 bar(12.8, 11.8, 3.7, 9.4),
                 bar(17.9, 2.8, 3.7, 5.4),
                 bar(17.9, 9.7, 3.7, 11.5),
+            ],
+            Self::Compass => vec![
+                disc(12.0, 12.0, 9.8),
+                cut(area(&[
+                    [17.0, 7.0],
+                    [13.9, 13.9],
+                    [7.0, 17.0],
+                    [10.1, 10.1],
+                ])),
+                disc(12.0, 12.0, 1.4),
             ],
             Self::Record => vec![
                 disc(12.0, 12.0, 9.8),
@@ -390,8 +401,9 @@ fn to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 29] = [
+    const ALL: [Icon; 30] = [
         Icon::Home,
+        Icon::Compass,
         Icon::Record,
         Icon::Heart,
         Icon::HeartEmpty,

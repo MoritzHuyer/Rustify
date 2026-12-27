@@ -10,6 +10,7 @@ use crate::{
     settings::{self, LOUDNESS},
     soloist::{Request, Status},
     ui::{self, Action, TEXT, accent, strong, weak},
+    update::State,
     worker::Command,
 };
 
@@ -30,6 +31,7 @@ impl App {
                 self.look(ui);
                 self.playing(ui, actions);
                 self.program(ui);
+                self.updates(ui);
                 self.data(ui);
                 shortcuts(ui);
                 account(ui, actions);
@@ -38,6 +40,9 @@ impl App {
 
                 if self.prefs != before {
                     self.apply_prefs(ui.ctx());
+                    if self.prefs.updates && !before.updates {
+                        self.send(Command::CheckUpdate(false));
+                    }
                     if self.prefs.loudness != before.loudness {
                         self.send(Command::Sound(Request::Restart));
                     }
@@ -194,9 +199,42 @@ impl App {
         });
     }
 
+    fn updates(&mut self, ui: &mut Ui) {
+        const VERSION: &str = env!("CARGO_PKG_VERSION");
+        card(ui, "Updates", |ui| {
+            let status = match &self.update {
+                State::Idle => format!("You have version {VERSION}"),
+                State::Checking => "Looking for a new version …".into(),
+                State::UpToDate => format!("You have the latest version ({VERSION})"),
+                State::Downloading(version) => format!("Downloading version {version} …"),
+                State::Ready(version) => format!("Version {version} is ready"),
+                State::Failed(message) => message.clone(),
+            };
+            row(ui, "Rustify", &status, |ui| match &self.update {
+                State::Ready(_) => {
+                    if ui.button("Restart and update").clicked() {
+                        self.install_update();
+                    }
+                }
+                State::Checking | State::Downloading(_) => {
+                    ui.spinner();
+                }
+                _ => {
+                    if ui.button("Check for updates").clicked() {
+                        self.send(Command::CheckUpdate(true));
+                    }
+                }
+            });
+            let hint = "Checks every hour and installs new versions the next time Rustify starts";
+            row(ui, "Update automatically", hint, |ui| {
+                toggle(ui, &mut self.prefs.updates);
+            });
+        });
+    }
+
     fn data(&mut self, ui: &mut Ui) {
         card(ui, "Your data", |ui| {
-            let hint = "Used for your recap and mixes. It never leaves this PC.";
+            let hint = "Used for your recap, mixes and Discover. It never leaves this PC.";
             row(ui, "Keep listening history", hint, |ui| {
                 toggle(ui, &mut self.prefs.history)
             });
