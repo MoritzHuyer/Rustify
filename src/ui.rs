@@ -1,0 +1,1447 @@
+//! Die Bausteine der Oberfläche: Seitenleiste, Kacheln, Titelliste, Playerleiste.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use eframe::egui::{
+    self, Align2, Color32, FontId, Id, Rect, Response, RichText, Sense, TextStyle, TextWrapMode,
+    Ui, Vec2, WidgetText, pos2, vec2,
+};
+
+use crate::{
+    brand, charts,
+    covers::Covers,
+    filter::{Filter, Sort},
+    fonts::is_invisible,
+    history,
+    icons::Icon,
+    library::{Library, OwnList},
+    model::{Card, Named, Page, Period, PlayerState, Repeat, Route, Sleep, Track, plural_titles},
+    panel::{Panel, sleep_hint},
+    titlebar,
+    worker::Command,
+};
+
+/// Farbe für das, was gerade läuft oder eingeschaltet ist. Die erste ist die normale.
+pub const COLORS: [(&str, Color32); 7] = [
+    ("Rust", Color32::from_rgb(228, 108, 62)),
+    ("Red", Color32::from_rgb(228, 96, 92)),
+    ("Gold", Color32::from_rgb(214, 170, 64)),
+    ("Teal", Color32::from_rgb(72, 180, 170)),
+    ("Blue", Color32::from_rgb(96, 152, 232)),
+    ("Purple", Color32::from_rgb(166, 128, 232)),
+    ("Pink", Color32::from_rgb(228, 114, 172)),
+];
+static COLOR: AtomicUsize = AtomicUsize::new(0);
+
+pub fn accent() -> Color32 {
+    COLORS[COLOR.load(Ordering::Relaxed)].1
+}
+
+/// Dunkle Fassung der gewählten Farbe für Flächen
+fn accent_dark() -> Color32 {
+    let [r, g, b, _] = accent().to_array();
+    let dark = |value: u8| (f32::from(value) * 0.41) as u8;
+    Color32::from_rgb(dark(r), dark(g), dark(b))
+}
+
+/// Das Logo als Bild, einmal geladen und dann wiederverwendet
+pub fn logo(ctx: &egui::Context) -> egui::load::SizedTexture {
+    let id = Id::new("logo");
+    let texture = ctx
+        .data(|data| data.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let icon = crate::icon();
+            let size = [icon.width as usize, icon.height as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+            let options =
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+            let texture = ctx.load_texture("logo", image, options);
+            ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+            texture
+        });
+    egui::load::SizedTexture::from_handle(&texture)
+}
+
+pub fn choose_color(ctx: &egui::Context, name: &str) {
+    if let Some(index) = COLORS.iter().position(|(other, _)| *other == name) {
+        COLOR.store(index, Ordering::Relaxed);
+    }
+    // Auch markierter Text und Auswahllisten sollen dazu passen.
+    ctx.all_styles_mut(|style| style.visuals.selection.bg_fill = accent_dark());
+}
+
+pub const TEXT: Color32 = Color32::from_gray(225);
+pub const WEAK: Color32 = Color32::from_gray(150);
+pub const HOVER: Color32 = Color32::from_gray(42);
+
+const ROW_HEIGHT: f32 = 54.0;
+const CARD_WIDTH: f32 = 156.0;
+const SMALL_CARD: f32 = 122.0;
+
+pub enum Action {
+    Do(Command),
+    Go(Route),
+    Back,
+    Forward,
+    /// Zwischen großem Fenster und Mini-Player wechseln
+    ToggleMini,
+    /// Vollbild mit großem Cover und Songtext
+    ToggleFull,
+    /// Eigene Listen (Nummer der Liste, Titelnummern)
+    NewList(Vec<String>),
+    SaveAsList(Arc<Vec<String>>),
+    RenameList(String),
+    DeleteList(String),
+    AddToList(String, Vec<String>),
+    RemoveFromList(String, String),
+    /// Sperren oder wieder erlauben
+    BlockTrack(String),
+    BlockArtist(Named),
+}
+
+/// Alles, was die Bausteine zum Zeichnen brauchen.
+pub struct View<'a> {
+    pub covers: &'a mut Covers,
+    pub tracks: &'a HashMap<String, Arc<Track>>,
+    pub player: &'a PlayerState,
+    pub library: &'a Library,
+    pub filter: &'a mut Filter,
+    /// Zuletzt gespielte Playlists, Alben und Künstler
+    pub recent: &'a [Card],
+    /// Hier landen die Nummern der gerade sichtbaren Titelzeilen
+    pub visible: Vec<usize>,
+    pub actions: &'a mut Vec<Action>,
+}
+
+impl View<'_> {
+    pub fn go(&mut self, route: Route) {
+        self.actions.push(Action::Go(route));
+    }
+
+    pub fn run(&mut self, command: Command) {
+        self.actions.push(Action::Do(command));
+    }
+
+    /// Text, der beim Anklicken eine Seite öffnet.
+    fn link(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        left_top: egui::Pos2,
+        width: f32,
+        text: RichText,
+        route: Route,
+    ) -> Rect {
+        let rect = draw_text(ui, left_top, width, text);
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.hovered() {
+            ui.painter()
+                .hline(rect.x_range(), rect.bottom() - 1.0, (1.0, WEAK));
+        }
+        if response.clicked() {
+            self.go(route);
+        }
+        rect
+    }
+
+    /// Mehrere Künstler hintereinander, jeder einzeln anklickbar.
+    pub fn artist_links(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        left_top: egui::Pos2,
+        width: f32,
+        artists: &[Named],
+        size: f32,
+    ) -> f32 {
+        let end = left_top.x + width;
+        let mut x = left_top.x;
+        for (index, artist) in artists.iter().enumerate() {
+            if index > 0 {
+                x = draw_text(ui, pos2(x, left_top.y), 12.0, weak(", ", size)).right();
+            }
+            if end - x < 24.0 {
+                break;
+            }
+            let route = Route::Artist(artist.id.clone());
+            let text = weak(&artist.name, size);
+            x = self
+                .link(
+                    ui,
+                    id.with(index),
+                    pos2(x, left_top.y),
+                    end - x,
+                    text,
+                    route,
+                )
+                .right();
+        }
+        x
+    }
+
+    // ---------- Seitenleiste ----------
+
+    pub fn sidebar(&mut self, ui: &mut Ui, route: &Route, playlists: Option<&[Card]>) {
+        ui.add_space(8.0);
+        for (icon, label, target) in places() {
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+            row_background(ui, rect, &response, is_same_place(route, &target));
+            let y = rect.center().y;
+            let color = place_color(is_same_place(route, &target));
+            icon.paint(ui.painter(), pos2(rect.left() + 20.0, y), 18.0, color);
+            let font = FontId::proportional(14.5);
+            ui.painter().text(
+                pos2(rect.left() + 40.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                TEXT,
+            );
+            if response.clicked() {
+                self.go(target);
+            }
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.weak("Playlists");
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+            let center = pos2(rect.right() - 16.0, rect.center().y);
+            let id = ui.id().with("neue-liste");
+            if icon_button(
+                ui,
+                id,
+                center,
+                Icon::Plus,
+                "New local playlist",
+                15.0,
+                false,
+                true,
+            )
+            .clicked()
+            {
+                self.actions.push(Action::NewList(Vec::new()));
+            }
+        });
+        ui.add_space(4.0);
+        if playlists.is_none() {
+            ui.spinner();
+        }
+        let own: Vec<Card> = self
+            .library
+            .lists
+            .iter()
+            .map(|list| self.own_card(list))
+            .collect();
+        let playlists = playlists.unwrap_or_default();
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+            ui,
+            52.0,
+            own.len() + playlists.len(),
+            |ui, range| {
+                for card in own
+                    .iter()
+                    .chain(playlists)
+                    .skip(range.start)
+                    .take(range.len())
+                {
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+                    row_background(ui, rect, &response, *route == card.route);
+                    let cover = Rect::from_min_size(rect.min + vec2(6.0, 6.0), Vec2::splat(40.0));
+                    self.picture(ui, cover, card);
+                    let left = cover.right() + 10.0;
+                    let width = rect.right() - left - 6.0;
+                    draw_text(
+                        ui,
+                        pos2(left, rect.top() + 8.0),
+                        width,
+                        strong(&card.title, 14.0),
+                    );
+                    draw_text(
+                        ui,
+                        pos2(left, rect.top() + 28.0),
+                        width,
+                        weak(&card.subtitle, 12.0),
+                    );
+                    if response.clicked() {
+                        self.go(card.route.clone());
+                    }
+                    response.context_menu(|ui| self.card_menu(ui, card));
+                }
+            },
+        );
+    }
+
+    /// Schmale Seitenleiste nur mit Bildern, wenn das Fenster klein ist
+    pub fn small_sidebar(&mut self, ui: &mut Ui, route: &Route, playlists: Option<&[Card]>) {
+        ui.add_space(8.0);
+        let size = ui.available_width();
+        for (icon, label, target) in places() {
+            let (rect, response) = ui.allocate_exact_size(vec2(size, 42.0), Sense::click());
+            row_background(ui, rect, &response, is_same_place(route, &target));
+            let color = place_color(is_same_place(route, &target));
+            icon.paint(ui.painter(), rect.center(), 21.0, color);
+            if response.on_hover_text(label).clicked() {
+                self.go(target);
+            }
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        let own = self.library.lists.iter().map(|list| self.own_card(list));
+        let cards: Vec<Card> = own
+            .chain(playlists.unwrap_or_default().iter().cloned())
+            .collect();
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show_rows(ui, size, cards.len(), |ui, range| {
+                for card in &cards[range] {
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+                    row_background(ui, rect, &response, *route == card.route);
+                    self.picture(ui, brand::square(rect.center(), 42.0), card);
+                    let response = response.on_hover_text(&card.title);
+                    if response.clicked() {
+                        self.go(card.route.clone());
+                    }
+                    response.context_menu(|ui| self.card_menu(ui, card));
+                }
+            });
+    }
+
+    pub fn own_card(&self, list: &OwnList) -> Card {
+        let first = list.tracks.first().and_then(|id| self.tracks.get(id));
+        Card {
+            route: Route::Own(list.id.clone()),
+            title: list.name.clone(),
+            subtitle: format!("Local playlist · {}", plural_titles(list.tracks.len())),
+            image: first.and_then(|track| track.cover.clone()),
+            round: false,
+        }
+    }
+
+    // ---------- Hauptbereich ----------
+
+    pub fn page(&mut self, ui: &mut Ui, page: &Page, playlists: Option<&[Card]>) {
+        egui::ScrollArea::vertical()
+            .id_salt(&page.route)
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                if page.route.is_playable() {
+                    // Oben in der Farbe des Bildes, nach unten verläuft sie ins Grau.
+                    let color = self.page_color(page);
+                    let color = brand::blend(ui.ctx(), Id::new("seitenfarbe"), color);
+                    let area = ui.clip_rect().expand2(vec2(18.0, 0.0));
+                    let top = ui.cursor().top();
+                    let glow = Rect::from_x_y_ranges(area.x_range(), top..=top + 380.0);
+                    brand::glow(&ui.painter().with_clip_rect(area), glow, color);
+                }
+                ui.add_space(20.0);
+                if page.route == Route::Home {
+                    self.home_top(ui, playlists.unwrap_or_default());
+                } else {
+                    self.header(ui, page);
+                }
+                if let Route::Stats(current) = page.route {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                        for (period, label) in Period::ALL {
+                            if ui.selectable_label(period == current, label).clicked() {
+                                self.go(Route::Stats(period));
+                            }
+                        }
+                    });
+                }
+                if let Some(habits) = &page.habits {
+                    charts::habits(ui, habits);
+                }
+                for section in &page.before {
+                    self.cards(ui, &section.title, &section.cards, section.max_rows);
+                }
+                if !page.tracks.is_empty() {
+                    if page.tracks_title.is_empty() {
+                        ui.add_space(16.0);
+                    } else {
+                        heading(ui, &page.tracks_title);
+                    }
+                    let can_filter =
+                        page.route.is_playable() && !matches!(page.route, Route::Artist(_));
+                    if can_filter && page.tracks.len() > 1 {
+                        self.filter_bar(ui, page);
+                    }
+                    if page.route.is_playable() {
+                        track_columns(ui, page);
+                    }
+                    self.track_list(ui, page);
+                }
+                for (index, section) in page.after.iter().enumerate() {
+                    self.cards(ui, &section.title, &section.cards, section.max_rows);
+                    if index == 0 && page.route == Route::Home {
+                        self.cards(ui, "Your playlists", playlists.unwrap_or_default(), 2);
+                    }
+                }
+                if !page.about.is_empty() {
+                    heading(ui, "About");
+                    let width = ui.available_width().min(720.0);
+                    let text = weak(&page.about, 14.0).line_height(Some(21.0));
+                    ui.scope(|ui| {
+                        ui.set_max_width(width);
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+                }
+                ui.add_space(28.0);
+            });
+    }
+
+    /// Begrüßung, Weiterhören und Schnellwahl
+    fn home_top(&mut self, ui: &mut Ui, playlists: &[Card]) {
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+        let greeting = history::daytime().greeting();
+        headline(ui, line.min, line.width(), greeting, 28.0);
+        ui.add_space(8.0);
+        let mut cards: Vec<Card> = self.recent.to_vec();
+        if !cards.is_empty() {
+            let last = cards.remove(0);
+            self.hero(ui, &last);
+            ui.add_space(10.0);
+        }
+        let liked = Card {
+            route: Route::Liked,
+            title: "Liked Songs".into(),
+            subtitle: "Playlist".into(),
+            image: None,
+            round: false,
+        };
+        let own = self.library.lists.iter().map(|list| self.own_card(list));
+        let more: Vec<Card> = std::iter::once(liked)
+            .chain(playlists.iter().cloned())
+            .chain(own)
+            .collect();
+        let hero = self.recent.first().map(|card| &card.route);
+        for card in more {
+            if Some(&card.route) != hero && cards.iter().all(|other| other.route != card.route) {
+                cards.push(card);
+            }
+        }
+        // Zwei volle Reihen, bei wenig Auswahl eine
+        let gap = 8.0;
+        let columns = (((ui.available_width() + gap) / 224.0) as usize).clamp(2, 4);
+        let count = cards.len().min(2 * columns);
+        let count = if count > columns {
+            count / columns * columns
+        } else {
+            count
+        };
+        let width = (ui.available_width() + gap) / columns as f32 - gap;
+        for (row, cards) in cards[..count].chunks(columns).enumerate() {
+            if row > 0 {
+                ui.add_space(gap - ui.spacing().item_spacing.y);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (column, card) in cards.iter().enumerate() {
+                    self.tile(ui, ("schnell", row, column), card, width);
+                }
+            });
+        }
+    }
+
+    /// Das zuletzt Gespielte groß oben auf der Startseite
+    fn hero(&mut self, ui: &mut Ui, card: &Card) {
+        let size = vec2(ui.available_width(), 148.0);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let color = match &card.route {
+            Route::Liked => accent_dark(),
+            Route::Mix(mix) => brand::mix_colors(*mix).0,
+            _ => self
+                .covers
+                .tint(card.image.as_deref())
+                .unwrap_or(Color32::from_gray(44)),
+        };
+        let color = brand::blend(ui.ctx(), Id::new("weiterhoeren-farbe"), color);
+        ui.painter().rect_filled(rect, 8.0, color);
+        let cover = Rect::from_min_size(rect.min + Vec2::splat(16.0), Vec2::splat(116.0));
+        self.picture(ui, cover, card);
+        let left = cover.right() + 18.0;
+        let width = rect.right() - left - 16.0;
+        let light = Color32::from_white_alpha(185);
+        let text = strong("Pick up where you left off", 13.0).color(light);
+        draw_text(ui, pos2(left, rect.top() + 18.0), width, text);
+        let top = pos2(left, rect.top() + 38.0);
+        headline(ui, top, width, &card.title, 27.0);
+        let button = Rect::from_min_size(pos2(left, rect.bottom() - 50.0), vec2(104.0, 34.0));
+        if primary_button(ui, response.id.with("play"), button, "Play").clicked() {
+            self.run(Command::PlayRoute(card.route.clone()));
+        } else if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.go(card.route.clone());
+        }
+    }
+
+    /// Flache Kachel: links das Bild, rechts der Name
+    pub fn tile(&mut self, ui: &mut Ui, id: impl std::hash::Hash, card: &Card, width: f32) {
+        let size = vec2(width.max(0.0), 56.0);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let id = ui.id().with(id);
+        let response = ui.interact(rect, id, Sense::click());
+        let hovered = ui.rect_contains_pointer(rect);
+        let on = brand::fade(ui.ctx(), id, hovered);
+        let gray = egui::lerp(37.0..=54.0, on) as u8;
+        ui.painter()
+            .rect_filled(rect, 5.0, Color32::from_gray(gray));
+        let image = Rect::from_min_size(rect.min, Vec2::splat(56.0));
+        let image = if card.round { image.shrink(5.0) } else { image };
+        self.picture(ui, image, card);
+        let left = rect.left() + 68.0;
+        let room = rect.right() - left - egui::lerp(8.0..=46.0, on);
+        draw_text(
+            ui,
+            pos2(left, rect.top() + 10.0),
+            room,
+            strong(&card.title, 14.0),
+        );
+        draw_text(
+            ui,
+            pos2(left, rect.top() + 30.0),
+            room,
+            weak(&card.subtitle, 12.0),
+        );
+        if on > 0.0 {
+            let center = pos2(rect.right() - 26.0, rect.center().y);
+            if play_circle(ui, id.with("play"), center, 16.0, on).clicked() {
+                self.run(Command::PlayRoute(card.route.clone()));
+            }
+        }
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.go(card.route.clone());
+        }
+        ui.interact(rect, id, Sense::click())
+            .context_menu(|ui| self.card_menu(ui, card));
+    }
+
+    /// Bild einer Karte. Lieblingssongs und Mixe haben ein eigenes.
+    fn picture(&mut self, ui: &Ui, rect: Rect, card: &Card) {
+        match &card.route {
+            Route::Liked => heart_art(ui, rect),
+            Route::Mix(mix) => brand::mix_art(ui.painter(), rect, *mix),
+            _ => self
+                .covers
+                .paint(ui, rect, card.image.as_deref(), card.round),
+        }
+    }
+
+    fn page_color(&self, page: &Page) -> Color32 {
+        let first = page.tracks.first().and_then(|id| self.tracks.get(id));
+        let color = match &page.route {
+            Route::Liked => Some(accent_dark()),
+            Route::Mix(mix) => Some(brand::mix_colors(*mix).0),
+            _ => self
+                .covers
+                .tint(page.image.as_deref())
+                .or_else(|| self.covers.tint(first?.cover.as_deref())),
+        };
+        color.unwrap_or(Color32::from_gray(38))
+    }
+
+    fn header(&mut self, ui: &mut Ui, page: &Page) {
+        if !page.route.is_playable() {
+            let (line, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+            headline(ui, line.min, line.width(), &page.title, 27.0);
+            if !page.subtitle.is_empty() {
+                ui.label(weak(&page.subtitle, 14.0));
+            }
+            return;
+        }
+        let round = matches!(page.route, Route::Artist(_));
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 172.0), Sense::hover());
+        let cover = Rect::from_min_size(rect.min, Vec2::splat(172.0));
+        if page.route == Route::Liked {
+            heart_art(ui, cover);
+        } else if let Route::Mix(mix) = page.route {
+            brand::mix_art(ui.painter(), cover, mix);
+        } else {
+            // Bei eigenen Listen ist das Bild erst da, wenn der erste Titel geladen ist.
+            let first = page
+                .tracks
+                .first()
+                .filter(|_| matches!(page.route, Route::Own(_)));
+            let first = first
+                .and_then(|id| self.tracks.get(id))
+                .and_then(|t| t.cover.as_deref());
+            self.covers
+                .paint(ui, cover, page.image.as_deref().or(first), round);
+        }
+
+        let left = cover.right() + 22.0;
+        let width = rect.right() - left;
+        draw_text(
+            ui,
+            pos2(left, rect.top() + 14.0),
+            width,
+            weak(&page.kind, 13.0).color(TEXT),
+        );
+        let (size, top) = if page.title.chars().count() as f32 * 21.0 > width {
+            (26.0, 42.0)
+        } else {
+            (42.0, 32.0)
+        };
+        headline(ui, pos2(left, rect.top() + top), width, &page.title, size);
+        let line = rect.top() + 86.0;
+        let mut x = left;
+        if !page.artists.is_empty() {
+            let id = ui.id().with("kopf-kuenstler");
+            x = self.artist_links(ui, id, pos2(x, line), width * 0.6, &page.artists, 14.0);
+            x = draw_text(ui, pos2(x, line), 30.0, weak("  ·  ", 14.0)).right();
+        }
+        draw_text(
+            ui,
+            pos2(x, line),
+            rect.right() - x,
+            weak(&page.subtitle, 14.0).color(Color32::from_white_alpha(165)),
+        );
+
+        let button = Rect::from_min_size(pos2(left, rect.bottom() - 48.0), vec2(136.0, 38.0));
+        let id = ui.id().with("seite-abspielen");
+        if primary_button(ui, id, button, "Play").clicked() {
+            self.run(Command::Play {
+                tracks: page.queue(),
+                start: None,
+            });
+        }
+        self.header_tools(ui, page, button.right() + 10.0, button.center().y);
+    }
+
+    /// Weitere Knöpfe neben "Abspielen", je nach Art der Seite.
+    fn header_tools(&mut self, ui: &mut Ui, page: &Page, left: f32, y: f32) {
+        let mut buttons: Vec<(&str, Action)> = Vec::new();
+        match &page.route {
+            Route::Own(id) => {
+                buttons.push(("Rename", Action::RenameList(id.clone())));
+                buttons.push(("Delete", Action::DeleteList(id.clone())));
+            }
+            Route::Mix(_) | Route::Playlist(_) if !page.tracks.is_empty() => {
+                buttons.push((
+                    "Save as local playlist",
+                    Action::SaveAsList(page.tracks.clone()),
+                ));
+            }
+            Route::Artist(id) => {
+                let blocked = self.library.blocked.has_artist(id);
+                let label = if blocked { "Unblock" } else { "Block" };
+                let artist = Named {
+                    id: id.clone(),
+                    name: page.title.clone(),
+                };
+                buttons.push((label, Action::BlockArtist(artist)));
+            }
+            _ => {}
+        }
+        let mut x = left;
+        for (label, action) in buttons {
+            let button = egui::Button::new(RichText::new(label).size(14.0));
+            let width = 30.0 + label.chars().count() as f32 * 8.0;
+            let rect = Rect::from_min_size(pos2(x, y - 19.0), vec2(width, 38.0));
+            if ui.put(rect, button).clicked() {
+                self.actions.push(action);
+            }
+            x = rect.right() + 8.0;
+        }
+    }
+
+    fn cards(&mut self, ui: &mut Ui, title: &str, cards: &[Card], max_rows: usize) {
+        if cards.is_empty() {
+            return;
+        }
+        heading(ui, title);
+        ui.push_id(title, |ui| {
+            let gap = 8.0;
+            let room = ui.available_width() + gap;
+            let mut columns = (room / (CARD_WIDTH + gap)).floor().max(1.0);
+            // Lieber etwas kleinere Kacheln als eine einzelne in der nächsten Reihe
+            let all = cards.len() as f32;
+            if max_rows > 1 && all > columns && room / all - gap >= SMALL_CARD {
+                columns = all;
+            }
+            let width = ((ui.available_width() + gap) / columns - gap).min(CARD_WIDTH * 1.25);
+            let size = vec2(width, width + 44.0);
+            for (row, cards) in cards.chunks(columns as usize).take(max_rows).enumerate() {
+                let (line, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::hover());
+                if !ui.is_rect_visible(line) {
+                    continue;
+                }
+                for (column, card) in cards.iter().enumerate() {
+                    let left_top = line.min + vec2(column as f32 * (width + gap), 0.0);
+                    let rect = Rect::from_min_size(left_top, size);
+                    self.card(ui, ui.id().with((row, column)), rect, card);
+                }
+            }
+        });
+    }
+
+    fn card(&mut self, ui: &Ui, id: Id, rect: Rect, card: &Card) {
+        let response = ui.interact(rect, id, Sense::click());
+        let hovered = ui.rect_contains_pointer(rect);
+        let on = brand::fade(ui.ctx(), id, hovered);
+        ui.painter()
+            .rect_filled(rect, 6.0, HOVER.gamma_multiply(on));
+        let cover = Rect::from_min_size(rect.min, Vec2::splat(rect.width())).shrink(8.0);
+        self.picture(ui, cover, card);
+        let (left, width) = (cover.left(), cover.width());
+        draw_text(
+            ui,
+            pos2(left, cover.bottom() + 7.0),
+            width,
+            strong(&card.title, 14.0),
+        );
+        draw_text(
+            ui,
+            pos2(left, cover.bottom() + 26.0),
+            width,
+            weak(&card.subtitle, 12.0),
+        );
+
+        if on > 0.0 {
+            // Der Knopf kommt ein kleines Stück von unten.
+            let center = cover.right_bottom() - vec2(26.0, 26.0 - (1.0 - on) * 8.0);
+            if play_circle(ui, id.with("play"), center, 20.0, on).clicked() {
+                self.run(Command::PlayRoute(card.route.clone()));
+            }
+        }
+        if response
+            .clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.go(card.route.clone());
+        }
+        response.context_menu(|ui| self.card_menu(ui, card));
+    }
+
+    fn card_menu(&mut self, ui: &mut Ui, card: &Card) {
+        ui.set_min_width(180.0);
+        if ui.button("Play").clicked() {
+            self.run(Command::PlayRoute(card.route.clone()));
+        }
+        if !matches!(card.route, Route::Artist(_)) && ui.button("Add to queue").clicked() {
+            self.run(Command::EnqueueRoute(card.route.clone()));
+        }
+        match &card.route {
+            Route::Artist(id) => {
+                let blocked = self.library.blocked.has_artist(id);
+                if ui
+                    .button(if blocked { "Unblock" } else { "Block artist" })
+                    .clicked()
+                {
+                    let artist = Named {
+                        id: id.clone(),
+                        name: card.title.clone(),
+                    };
+                    self.actions.push(Action::BlockArtist(artist));
+                }
+            }
+            Route::Own(id) => {
+                ui.separator();
+                if ui.button("Rename").clicked() {
+                    self.actions.push(Action::RenameList(id.clone()));
+                }
+                if ui.button("Delete").clicked() {
+                    self.actions.push(Action::DeleteList(id.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Suchen und Sortieren in der Liste.
+    fn filter_bar(&mut self, ui: &mut Ui, page: &Page) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = vec2(8.0, 5.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter.text)
+                    .hint_text("Search in this playlist")
+                    .margin(vec2(10.0, 6.0))
+                    .desired_width(230.0),
+            );
+            if !self.filter.text.is_empty() {
+                let image = Icon::Close.image(ui.ctx(), 13.0, TEXT);
+                let button = ui.add(egui::Button::image(image));
+                if button.on_hover_text("Clear").clicked() {
+                    self.filter.text.clear();
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(weak("Sort by", 13.0));
+            egui::ComboBox::from_id_salt("sortieren")
+                .selected_text(self.filter.sort.label())
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for (sort, label) in Sort::ALL {
+                        ui.selectable_value(&mut self.filter.sort, sort, label);
+                    }
+                });
+            if self.filter.is_active() {
+                let missing = page
+                    .tracks
+                    .iter()
+                    .filter(|id| !self.tracks.contains_key(*id))
+                    .count();
+                if missing > 0 {
+                    ui.spinner();
+                    ui.label(weak(format!("Loading {missing} more …"), 13.0));
+                } else if let Some(shown) = self.filter.shown(page, self.tracks) {
+                    ui.label(weak(plural_titles(shown.len()), 13.0));
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    /// Zeichnet nur die sichtbaren Zeilen, darum sind auch tausende Titel kein Problem.
+    fn track_list(&mut self, ui: &mut Ui, page: &Page) {
+        let shown = self.filter.shown(page, self.tracks);
+        let count = shown
+            .as_ref()
+            .map_or(page.tracks.len(), |shown| shown.len());
+        let height = count as f32 * ROW_HEIGHT;
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let clip = ui.clip_rect();
+        let first = ((clip.top() - area.top()) / ROW_HEIGHT).floor().max(0.0) as usize;
+        let last = ((clip.bottom() - area.top()) / ROW_HEIGHT).ceil().max(0.0) as usize;
+        for row in first..last.min(count) {
+            let index = shown.as_ref().map_or(row, |shown| shown[row]);
+            let top = area.top() + row as f32 * ROW_HEIGHT;
+            let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), ROW_HEIGHT));
+            self.visible.push(index);
+            self.track_row(
+                ui,
+                rect,
+                page,
+                index,
+                shown.as_deref().map(|shown| (row, &shown[..])),
+            );
+        }
+    }
+
+    /// `shown`: Zeile und alle gezeigten Titel, falls die Liste gefiltert oder sortiert ist
+    fn track_row(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        page: &Page,
+        index: usize,
+        shown: Option<(usize, &[usize])>,
+    ) {
+        let id = ui.id().with(("titel", index));
+        let response = ui.interact(rect, id, Sense::click());
+        let hovered = ui.rect_contains_pointer(rect);
+        let on = brand::fade(ui.ctx(), id, hovered);
+        ui.painter()
+            .rect_filled(rect, 5.0, Color32::from_white_alpha(18).gamma_multiply(on));
+        let is_current = self
+            .player
+            .track
+            .as_ref()
+            .is_some_and(|track| track.id == page.tracks[index]);
+        let color = if is_current { accent() } else { TEXT };
+
+        // Nummer, beim Darüberfahren ein Play-Zeichen
+        let center = pos2(rect.left() + 24.0, rect.center().y);
+        if hovered {
+            let icon = if is_current && !self.player.paused {
+                Icon::Pause
+            } else {
+                Icon::Play
+            };
+            icon.paint(ui.painter(), center, 16.0, color);
+        } else if is_current {
+            brand::levels(ui, center, 15.0, color);
+        } else {
+            let font = FontId::proportional(13.0);
+            let number = (index + 1).to_string();
+            ui.painter()
+                .text(center, Align2::CENTER_CENTER, number, font, WEAK);
+        }
+
+        let mut left = rect.left() + 50.0;
+        let Some(track) = self.tracks.get(&page.tracks[index]).cloned() else {
+            draw_text(ui, pos2(left, rect.top() + 18.0), 100.0, weak("…", 14.0));
+            return;
+        };
+        let is_album = matches!(page.route, Route::Album(_));
+        if !is_album {
+            let cover = Rect::from_min_size(pos2(left, rect.top() + 7.0), Vec2::splat(40.0));
+            self.covers
+                .paint(ui, cover, track.cover_small.as_deref(), false);
+            left = cover.right() + 12.0;
+        }
+
+        let right = rect.right() - 62.0;
+        let show_album = !is_album && rect.width() > 560.0;
+        let title_end = if show_album {
+            left + (right - left) * 0.58
+        } else {
+            right
+        };
+        let width = title_end - left - 14.0;
+        let blocked = self.library.blocked.covers(&track);
+        let color = if blocked && !is_current {
+            Color32::from_gray(105)
+        } else {
+            color
+        };
+        let title = strong(&track.name, 14.5).color(color);
+        draw_text(ui, pos2(left, rect.top() + 9.0), width, title);
+        let line = pos2(left, rect.top() + 29.0);
+        self.artist_links(ui, id.with("kuenstler"), line, width, &track.artists, 12.5);
+        if show_album {
+            self.link(
+                ui,
+                id.with("album"),
+                pos2(title_end, rect.top() + 18.0),
+                right - title_end - 10.0,
+                weak(&track.album.name, 13.0),
+                Route::Album(track.album.id.clone()),
+            );
+        }
+        ui.painter().text(
+            pos2(rect.right() - 14.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            format_time(track.duration_ms),
+            FontId::proportional(13.0),
+            WEAK,
+        );
+
+        if response.clicked() {
+            if is_current {
+                self.run(Command::TogglePause);
+            } else if let Some((row, shown)) = shown {
+                let tracks = shown
+                    .iter()
+                    .map(|index| page.tracks[*index].clone())
+                    .collect();
+                self.run(Command::Play {
+                    tracks,
+                    start: Some(row),
+                });
+            } else {
+                self.run(Command::Play {
+                    tracks: page.queue(),
+                    start: Some(index),
+                });
+            }
+        }
+        response.context_menu(|ui| self.track_menu(ui, &track, &page.route));
+    }
+
+    // ---------- Playerleiste ----------
+
+    /// Liefert `true`, wenn die Lautstärke geändert wurde.
+    pub fn player_bar(
+        &mut self,
+        ui: &mut Ui,
+        position_ms: u32,
+        drag: &mut Option<f32>,
+        volume: &mut f32,
+        panel: &mut Panel,
+    ) -> bool {
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, Sense::hover());
+        let side = (rect.width() * 0.29).min(330.0);
+        let player = self.player;
+
+        // Links: was gerade läuft
+        if let Some(track) = &player.track {
+            let cover = Rect::from_min_size(
+                pos2(rect.left() + 4.0, rect.center().y - 30.0),
+                Vec2::splat(60.0),
+            );
+            self.covers.paint(ui, cover, track.cover.as_deref(), false);
+            let open = *panel == Panel::Song;
+            let response = ui
+                .interact(cover, ui.id().with("laeuft-bild"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if open { "Hide details" } else { "Show details" });
+            let on = brand::fade(ui.ctx(), response.id, response.hovered());
+            let shade = Color32::from_black_alpha((150.0 * on) as u8);
+            ui.painter().rect_filled(cover, 4.0, shade);
+            let icon = if open { Icon::Forward } else { Icon::Back };
+            let white = Color32::WHITE.gamma_multiply(on);
+            icon.paint(ui.painter(), cover.center(), 24.0, white);
+            if response.clicked() {
+                panel.toggle(Panel::Song);
+            }
+            let left = cover.right() + 12.0;
+            let width = rect.left() + side - left;
+            let id = ui.id().with("laeuft");
+            let route = Route::Album(track.album.id.clone());
+            let top = rect.center().y - 20.0;
+            self.link(
+                ui,
+                id,
+                pos2(left, top),
+                width,
+                strong(&track.name, 14.5),
+                route,
+            );
+            self.artist_links(ui, id, pos2(left, top + 22.0), width, &track.artists, 12.5);
+        }
+
+        // Mitte: Knöpfe und Fortschritt
+        let middle = Rect::from_min_max(
+            pos2(rect.left() + side + 12.0, rect.top()),
+            pos2(rect.right() - side - 12.0, rect.bottom()),
+        );
+        let active = player.track.is_some();
+        let y = rect.top() + 27.0;
+        let (repeat_icon, repeat_hint) = match player.repeat {
+            Repeat::Off => (Icon::Repeat, "Repeat: off"),
+            Repeat::All => (Icon::Repeat, "Repeat: all"),
+            Repeat::One => (Icon::RepeatOne, "Repeat: this song"),
+        };
+        let shuffle_hint = if player.shuffle {
+            "Shuffle: on"
+        } else {
+            "Shuffle: off"
+        };
+        let play = if active && !player.paused {
+            (Icon::Pause, "Pause")
+        } else {
+            (Icon::Play, "Play")
+        };
+        let repeat_on = player.repeat != Repeat::Off;
+        let buttons = [
+            (
+                Icon::Shuffle,
+                shuffle_hint,
+                18.0,
+                player.shuffle,
+                true,
+                Command::ToggleShuffle,
+            ),
+            (
+                Icon::Previous,
+                "Previous",
+                20.0,
+                false,
+                active,
+                Command::Previous,
+            ),
+            (play.0, play.1, 26.0, false, active, Command::TogglePause),
+            (Icon::Next, "Next", 20.0, false, active, Command::Next),
+            (
+                repeat_icon,
+                repeat_hint,
+                18.0,
+                repeat_on,
+                true,
+                Command::CycleRepeat,
+            ),
+        ];
+        for (index, (icon, hint, size, on, enabled, command)) in buttons.into_iter().enumerate() {
+            let center = pos2(middle.center().x + (index as f32 - 2.0) * 46.0, y);
+            let id = ui.id().with(("knopf", index));
+            if index == 2 {
+                if play_button(ui, id, center, icon, hint, enabled).clicked() {
+                    self.run(command);
+                }
+                continue;
+            }
+            if icon_button(ui, id, center, icon, hint, size, on, enabled).clicked() {
+                self.run(command);
+            }
+        }
+
+        let duration = player.track.as_ref().map_or(0, |track| track.duration_ms);
+        let playing = position_ms as f32 / duration.max(1) as f32;
+        let shown = drag.unwrap_or(playing).clamp(0.0, 1.0);
+        let line = rect.top() + 63.0;
+        let bar_width = (middle.width() - 100.0).clamp(40.0, 560.0);
+        let bar = Rect::from_center_size(pos2(middle.center().x, line), vec2(bar_width, 16.0));
+        let time = |x: f32, align: Align2, ms: u32| {
+            let font = FontId::proportional(12.0);
+            ui.painter()
+                .text(pos2(x, line), align, format_time(ms), font, WEAK);
+        };
+        time(
+            bar.left() - 8.0,
+            Align2::RIGHT_CENTER,
+            (shown * duration as f32) as u32,
+        );
+        time(bar.right() + 8.0, Align2::LEFT_CENTER, duration);
+        let (response, value) = slider(ui, "fortschritt", bar, shown, active);
+        if value.is_some() {
+            *drag = value;
+        }
+        if (response.drag_stopped() || response.clicked())
+            && let Some(value) = drag.take()
+        {
+            self.run(Command::Seek((value * duration as f32) as u32));
+        }
+
+        // Rechts: Songtext, Warteschlange, Einschlaf-Timer, Mini-Player und Lautstärke
+        let width = (side - 214.0).clamp(46.0, 110.0);
+        let bar = Rect::from_center_size(
+            pos2(rect.right() - 14.0 - width / 2.0, rect.center().y),
+            vec2(width, 16.0),
+        );
+        let icon = match *volume {
+            volume if volume <= 0.0 => Icon::Mute,
+            volume if volume < 0.4 => Icon::Quiet,
+            _ => Icon::Loud,
+        };
+        let place = pos2(bar.left() - 20.0, bar.center().y);
+        icon.paint(ui.painter(), place, 18.0, Color32::from_gray(190));
+        let tools = [
+            (
+                Icon::Microphone,
+                "Lyrics".to_string(),
+                *panel == Panel::Lyrics,
+            ),
+            (Icon::Queue, "Queue".to_string(), *panel == Panel::Queue),
+            (
+                Icon::Moon,
+                sleep_hint(player.sleep),
+                player.sleep != Sleep::Off,
+            ),
+            (Icon::Mini, "Mini player (stays on top)".to_string(), false),
+            (
+                Icon::Full,
+                "Full screen with lyrics (F11)".to_string(),
+                false,
+            ),
+        ];
+        for (index, (icon, hint, on)) in tools.into_iter().enumerate() {
+            let x = bar.left() - 48.0 - (4 - index) as f32 * 32.0;
+            let id = ui.id().with(("werkzeug", index));
+            let button = icon_button(
+                ui,
+                id,
+                pos2(x, rect.center().y),
+                icon,
+                &hint,
+                18.0,
+                on,
+                true,
+            );
+            match index {
+                0 if button.clicked() => panel.toggle(Panel::Lyrics),
+                1 if button.clicked() => panel.toggle(Panel::Queue),
+                2 => {
+                    egui::Popup::menu(&button).show(|ui| self.sleep_menu(ui));
+                }
+                3 if button.clicked() => self.actions.push(Action::ToggleMini),
+                4 if button.clicked() => self.actions.push(Action::ToggleFull),
+                _ => {}
+            }
+        }
+        let (response, value) = slider(ui, "lautstaerke", bar, *volume, true);
+        response.on_hover_text("Volume");
+        if let Some(value) = value {
+            *volume = value;
+            self.run(Command::Volume(value));
+        }
+        value.is_some()
+    }
+}
+
+/// Die festen Seiten in der Seitenleiste
+fn places() -> [(Icon, &'static str, Route); 4] {
+    [
+        (Icon::Home, "Home", Route::Home),
+        (Icon::Record, "New releases", Route::News),
+        (Icon::Heart, "Liked Songs", Route::Liked),
+        (Icon::Chart, "Recap", Route::Stats(Period::Month)),
+    ]
+}
+
+/// Die offene Seite leuchtet in der gewählten Farbe.
+fn place_color(open: bool) -> Color32 {
+    if open {
+        accent()
+    } else {
+        Color32::from_gray(200)
+    }
+}
+
+fn is_same_place(route: &Route, place: &Route) -> bool {
+    route == place || matches!((route, place), (Route::Stats(_), Route::Stats(_)))
+}
+
+/// Rundere Knöpfe und Menüs
+pub fn prepare_style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        let widgets = &mut style.visuals.widgets;
+        for state in [
+            &mut widgets.noninteractive,
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+            &mut widgets.open,
+        ] {
+            state.corner_radius = 6.into();
+        }
+        style.visuals.menu_corner_radius = 8.into();
+        style.visuals.window_corner_radius = 10.into();
+        style.interaction.tooltip_delay = 0.35;
+    });
+}
+
+pub fn strong(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(printable(text)).size(size).color(TEXT)
+}
+
+pub fn weak(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(printable(text)).size(size).color(WEAK)
+}
+
+/// Entfernt unsichtbare Emoji-Steuerzeichen, die sonst als Kästchen erscheinen.
+fn printable(text: impl Into<String>) -> String {
+    let mut text = text.into();
+    text.retain(|c| !is_invisible(c));
+    text
+}
+
+fn heading(ui: &mut Ui, text: &str) {
+    ui.add_space(24.0);
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::hover());
+    headline(ui, line.min, line.width(), text, 19.5);
+    ui.add_space(4.0);
+}
+
+/// Kräftige Überschrift. Die eingebaute Schrift gibt es nur in dünn, darum wird sie
+/// zweimal ganz leicht versetzt gezeichnet.
+pub fn headline(ui: &Ui, left_top: egui::Pos2, width: f32, text: &str, size: f32) -> Rect {
+    let shift = (size * 0.022).clamp(0.35, 0.8);
+    let text = strong(text, size).color(Color32::from_gray(242));
+    draw_text(ui, left_top + vec2(shift, 0.0), width - shift, text.clone());
+    draw_text(ui, left_top, width - shift, text)
+}
+
+/// Titelbild der Lieblingssongs
+fn heart_art(ui: &Ui, rect: Rect) {
+    ui.painter().rect_filled(rect, 4.0, accent_dark());
+    let size = rect.height() * 0.5;
+    Icon::Heart.paint(ui.painter(), rect.center(), size, accent());
+}
+
+/// Der wichtigste Knopf einer Seite, in der gewählten Farbe
+fn primary_button(ui: &Ui, id: Id, rect: Rect, label: &str) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    let on = brand::fade(ui.ctx(), id, response.hovered());
+    let color = egui::lerp(
+        egui::Rgba::from(accent())..=egui::Rgba::from(Color32::WHITE),
+        on * 0.18,
+    );
+    let shape = if response.is_pointer_button_down_on() {
+        rect.shrink(1.0)
+    } else {
+        rect
+    };
+    ui.painter().rect_filled(shape, 6.0, color);
+    let font = FontId::proportional(15.5);
+    let dark = Color32::from_gray(20);
+    let text = ui.painter().layout_no_wrap(label.into(), font, dark);
+    // Icon und Wort zusammen in die Mitte
+    let (icon, gap) = (17.0, 7.0);
+    let left = rect.center().x - (icon + gap + text.size().x) / 2.0;
+    let place = pos2(left + icon / 2.0, rect.center().y);
+    Icon::Play.paint(ui.painter(), place, icon, dark);
+    let top = rect.center().y - text.size().y / 2.0;
+    ui.painter()
+        .galley(pos2(left + icon + gap, top), text, dark);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Runder Play-Knopf auf Kacheln, `on` von 0 (unsichtbar) bis 1
+fn play_circle(ui: &Ui, id: Id, center: egui::Pos2, radius: f32, on: f32) -> Response {
+    let area = brand::square(center, radius * 2.0);
+    let response = ui
+        .interact(area, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Play");
+    let grow = brand::fade(ui.ctx(), id, response.hovered());
+    let color = accent().gamma_multiply(on);
+    ui.painter()
+        .circle_filled(center, radius * (1.0 + 0.07 * grow), color);
+    let dark = Color32::from_gray(20).gamma_multiply(on);
+    Icon::Play.paint(ui.painter(), center, (radius * 1.05).round(), dark);
+    response
+}
+
+/// Der große helle Knopf in der Mitte der Playerleiste
+fn play_button(
+    ui: &Ui,
+    id: Id,
+    center: egui::Pos2,
+    icon: Icon,
+    hint: &str,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(brand::square(center, 40.0), id, sense);
+    let grow = brand::fade(ui.ctx(), id, enabled && response.hovered());
+    let mut radius = 18.0 + 1.3 * grow;
+    if response.is_pointer_button_down_on() {
+        radius -= 1.6;
+    }
+    let gray = if enabled { 236 } else { 80 };
+    ui.painter()
+        .circle_filled(center, radius, Color32::from_gray(gray));
+    icon.paint(ui.painter(), center, 20.0, Color32::from_gray(22));
+    response.on_hover_text(hint)
+}
+
+/// Kopfzeile über den Titeln
+fn track_columns(ui: &mut Ui, page: &Page) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let y = rect.center().y - 2.0;
+    let is_album = matches!(page.route, Route::Album(_));
+    let left = rect.left() + if is_album { 50.0 } else { 102.0 };
+    let right = rect.right() - 62.0;
+    let text = |x: f32, align: Align2, label: &str| {
+        let font = FontId::proportional(12.5);
+        ui.painter().text(pos2(x, y), align, label, font, WEAK);
+    };
+    text(rect.left() + 24.0, Align2::CENTER_CENTER, "#");
+    text(left, Align2::LEFT_CENTER, "Title");
+    if !is_album && rect.width() > 560.0 {
+        text(left + (right - left) * 0.58, Align2::LEFT_CENTER, "Album");
+    }
+    text(rect.right() - 14.0, Align2::RIGHT_CENTER, "Time");
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 2.0,
+        (1.0, Color32::from_white_alpha(18)),
+    );
+    ui.add_space(2.0);
+}
+
+/// Einzeiliger Text, der bei Platzmangel mit "…" endet. Liefert die belegte Fläche.
+pub fn draw_text(ui: &Ui, left_top: egui::Pos2, width: f32, text: RichText) -> Rect {
+    let galley = WidgetText::from(text).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        width.max(0.0),
+        TextStyle::Body,
+    );
+    let rect = Rect::from_min_size(left_top, galley.size());
+    ui.painter().galley(left_top, galley, TEXT);
+    rect
+}
+
+fn row_background(ui: &Ui, rect: Rect, response: &Response, selected: bool) {
+    let selected = brand::fade(ui.ctx(), response.id.with("gewaehlt"), selected);
+    let hovered = brand::fade(ui.ctx(), response.id, response.hovered());
+    let hover = HOVER.gamma_multiply(hovered * (1.0 - selected));
+    ui.painter().rect_filled(rect, 5.0, hover);
+    let color = Color32::from_gray(55).gamma_multiply(selected);
+    ui.painter().rect_filled(rect, 5.0, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button(
+    ui: &Ui,
+    id: Id,
+    center: egui::Pos2,
+    icon: Icon,
+    hint: &str,
+    size: f32,
+    on: bool,
+    enabled: bool,
+) -> Response {
+    // Kleine Icons stehen enger beieinander und bekommen eine kleinere Fläche.
+    let area = if size > 18.0 { 38.0 } else { 32.0 };
+    let rect = Rect::from_center_size(center, Vec2::splat(area));
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, id, sense);
+    titlebar::control(rect);
+    let color = match (enabled, on, response.hovered()) {
+        (false, ..) => Color32::from_gray(80),
+        (_, true, _) => accent(),
+        (_, _, true) => Color32::WHITE,
+        _ => Color32::from_gray(190),
+    };
+    let glow = brand::fade(ui.ctx(), id, enabled && response.hovered());
+    ui.painter()
+        .circle_filled(center, area / 2.0, HOVER.gamma_multiply(glow));
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let size = if pressed { size * 0.9 } else { size };
+    icon.paint(ui.painter(), center, size, color);
+    response.on_hover_text(hint)
+}
+
+/// Schmaler Schieberegler. Liefert den neuen Wert (0 bis 1), solange er bewegt wird.
+pub fn slider(
+    ui: &Ui,
+    name: &str,
+    rect: Rect,
+    value: f32,
+    enabled: bool,
+) -> (Response, Option<f32>) {
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, ui.id().with(name), sense);
+    titlebar::control(rect);
+    let line = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
+    ui.painter().rect_filled(line, 2.0, Color32::from_gray(75));
+    let mut filled = line;
+    filled.set_width(line.width() * value.clamp(0.0, 1.0));
+    let active = enabled && (response.hovered() || response.dragged());
+    ui.painter().rect_filled(
+        filled,
+        2.0,
+        if active {
+            accent()
+        } else {
+            Color32::from_gray(200)
+        },
+    );
+    if active {
+        ui.painter()
+            .circle_filled(filled.right_center(), 6.0, Color32::WHITE);
+    }
+    let moved = (response.dragged() || response.clicked())
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .map(|pointer| ((pointer.x - line.left()) / line.width()).clamp(0.0, 1.0));
+    (response, moved)
+}
+
+fn format_time(ms: u32) -> String {
+    let seconds = ms / 1000;
+    match seconds / 3600 {
+        0 => format!("{}:{:02}", seconds / 60, seconds % 60),
+        hours => format!("{hours}:{:02}:{:02}", seconds / 60 % 60, seconds % 60),
+    }
+}

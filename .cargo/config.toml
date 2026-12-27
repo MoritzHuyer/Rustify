@@ -1,0 +1,3 @@
+# Die Microsoft-Laufzeit fest einbauen, damit Rustify auf jedem Windows-PC startet.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
