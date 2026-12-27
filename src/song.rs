@@ -12,7 +12,7 @@ use crate::{
     icons::Icon,
     model::{ArtistInfo, Lyrics, PlayerState, Route},
     panel::{LyricsView, Panel, current_line},
-    ui::{Action, TEXT, View, WEAK, draw_text, headline, strong, weak},
+    ui::{Action, TEXT, View, WEAK, accent, draw_text, headline, strong, weak},
 };
 
 /// Dunkle Fläche in der Farbe des Covers
@@ -70,10 +70,13 @@ impl View<'_> {
                 }
                 ui.add_space(10.0);
                 let (line, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
-                headline(ui, line.min, width, &track.name, 20.0);
+                headline(ui, line.min, width - 38.0, &track.name, 20.0);
+                let heart = pos2(line.right() - 14.0, line.top() + 22.0);
+                let id = ui.id().with("song-herz");
+                self.heart(ui, id, heart, &track.id, 21.0, accent());
                 let id = ui.id().with("song-kuenstler");
                 let artists = pos2(line.left(), line.top() + 27.0);
-                self.artist_links(ui, id, artists, width, &track.artists, 14.0);
+                self.artist_links(ui, id, artists, width - 38.0, &track.artists, 14.0);
 
                 if let Some(Ok(Some(lyrics))) = &lyrics.result
                     && lyrics.synced
@@ -208,13 +211,16 @@ impl View<'_> {
         self.covers
             .paint_sized(ui, cover, track.cover_large.as_deref(), false, true);
         let line = pos2(cover.left(), cover.bottom() + 20.0);
-        headline(ui, line, size, &track.name, 30.0);
+        headline(ui, line, size - 56.0, &track.name, 30.0);
+        let heart = pos2(cover.right() - 18.0, line.y + 28.0);
+        let id = ui.id().with("gross-herz");
+        self.heart(ui, id, heart, &track.id, 30.0, Color32::WHITE);
         let names: Vec<&str> = track.artists.iter().map(|a| a.name.as_str()).collect();
         let light = Color32::from_white_alpha(190);
         draw_text(
             ui,
             line + vec2(0.0, 42.0),
-            size,
+            size - 56.0,
             strong(names.join(", "), 18.0).color(light),
         );
 

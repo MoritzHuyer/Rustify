@@ -17,7 +17,11 @@ use librespot_protocol::{
     extension_kind::ExtensionKind,
     playlist4_external::{MetaItem, SelectedListContent},
 };
-use protobuf::{EnumOrUnknown, Message};
+use protobuf::{CodedOutputStream, EnumOrUnknown, Message};
+use reqwest::{
+    Method,
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue},
+};
 
 use crate::{
     history,
@@ -596,12 +600,32 @@ impl Catalog {
         Ok(page)
     }
 
-    async fn liked_ids(&self) -> Result<Vec<String>, String> {
+    pub async fn liked_ids(&self) -> Result<Vec<String>, String> {
         self.context(&format!(
             "spotify:user:{}:collection",
             self.session.username()
         ))
         .await
+    }
+
+    /// Setzt oder entfernt das Herz bei Spotify.
+    pub async fn like(&self, id: &str, on: bool) -> Result<(), String> {
+        let uri = track_uri(id).and_then(|uri| uri.to_uri().ok());
+        let uri = uri.ok_or("This song can't be saved.")?;
+        let body = like_request(&self.session.username(), &uri, on, history::now());
+        let format = HeaderValue::from_static("application/vnd.collection-v2.spotify.proto");
+        let headers = HeaderMap::from_iter([(CONTENT_TYPE, format.clone()), (ACCEPT, format)]);
+        self.session
+            .spclient()
+            .request(
+                &Method::POST,
+                "/collection/v2/write",
+                Some(headers),
+                Some(&body),
+            )
+            .await
+            .map(drop)
+            .map_err(load_error)
     }
 
     async fn artist(&self, route: Route, id: &str) -> Result<Page, String> {
@@ -913,6 +937,30 @@ fn track_uri(id: &str) -> Option<SpotifyUri> {
     parse_id(id).ok().map(|id| SpotifyUri::Track { id })
 }
 
+/// Nachricht im Format von Spotify (WriteRequest aus collection2v2.proto)
+fn like_request(user: &str, uri: &str, on: bool, now: u64) -> Vec<u8> {
+    let write = |fill: &dyn Fn(&mut CodedOutputStream) -> protobuf::Result<()>| {
+        let mut bytes = Vec::new();
+        let mut out = CodedOutputStream::vec(&mut bytes);
+        // In den Speicher zu schreiben kann nicht fehlschlagen.
+        let _ = fill(&mut out).and_then(|()| out.flush());
+        drop(out);
+        bytes
+    };
+    let item = write(&|out| {
+        out.write_string(1, uri)?;
+        out.write_int32(2, now as i32)?;
+        if on { Ok(()) } else { out.write_bool(3, true) }
+    });
+    let number: String = (0..16).map(|_| fastrand::digit(16)).collect();
+    write(&|out| {
+        out.write_string(1, user)?;
+        out.write_string(2, "collection")?;
+        out.write_bytes(3, &item)?;
+        out.write_string(4, &number)
+    })
+}
+
 fn track_ids<'a>(uris: impl Iterator<Item = &'a SpotifyUri>) -> Vec<String> {
     uris.filter(|uri| matches!(uri, SpotifyUri::Track { .. }))
         .filter_map(|uri| uri.to_id().ok())
@@ -1110,6 +1158,17 @@ mod tests {
         let lists = vec![list(&["a", "b", "c"]), list(&["d"]), list(&["b", "e"])];
         assert_eq!(take_turns(lists), ["a", "d", "b", "e", "c"]);
         assert!(take_turns(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn writes_likes_the_way_spotify_expects() {
+        let bytes = like_request("me", "x", true, 5);
+        // Nutzer, Sammlung, dann der Eintrag mit Titel und Zeitpunkt
+        let start = b"\x0a\x02me\x12\x0acollection\x1a\x05\x0a\x01x\x10\x05\x22\x10";
+        assert!(bytes.starts_with(start));
+        assert_eq!(bytes.len(), start.len() + 16);
+        let removed = like_request("me", "x", false, 5);
+        assert!(removed.windows(4).any(|part| part == b"\x10\x05\x18\x01"));
     }
 
     #[test]

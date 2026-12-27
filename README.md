@@ -15,8 +15,10 @@ while it sits idle.
 ## Features
 
 - **Home that changes** with the time of day, your recent music, daily mixes and new releases from your artists
+- **A logo that listens**: its bars are an equalizer for the song that is playing
 - **Song panel** with cover, synced lyrics, queue and similar artists
 - **Full screen** with a large cover and lyrics, and a **mini player** that stays on top
+- **Like songs** with the heart button, straight into your Liked Songs on Spotify
 - **Local playlists**, sorting and searching inside playlists, blocking songs and artists
 - **Endless music**, sleep timer and picking up where you left off
 - **Listening recap** that is stored only on your PC
@@ -45,6 +47,7 @@ installer instead.
 | Keys | What they do |
 | --- | --- |
 | F11 | Full screen with lyrics |
+| Ctrl + L | Like the current song |
 | Ctrl + M | Mini player |
 | Ctrl + , | Settings |
 
@@ -54,7 +57,7 @@ The complete list is in the settings.
 
 | Part | Files |
 | --- | --- |
-| Window, title bar, icons and logo | `src/main.rs`, `src/titlebar.rs`, `src/icons.rs`, `src/brand.rs` |
+| Window, title bar, icons and logo | `src/main.rs`, `src/titlebar.rs`, `src/icons.rs`, `src/brand.rs`, `src/meter.rs` |
 | Pages, song panel, player bar | `src/ui.rs`, `src/song.rs`, `src/panel.rs` |
 | Looking up music (via [librespot](https://github.com/librespot-org/librespot)) | `src/catalog.rs` |
 | Playback | `src/playback.rs`, `src/soloist.rs`, `src/worker.rs` |

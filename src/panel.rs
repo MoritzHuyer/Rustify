@@ -336,6 +336,17 @@ impl View<'_> {
         if ui.button("Go to song radio").clicked() {
             self.run(Command::Radio(track.id.clone()));
         }
+        let liked = &self.library.liked;
+        if liked.is_known() {
+            let (on, label) = if liked.has(&track.id) {
+                (false, "Remove from Liked Songs")
+            } else {
+                (true, "Add to Liked Songs")
+            };
+            if ui.button(label).clicked() {
+                self.actions.push(Action::Like(track.id.clone(), on));
+            }
+        }
         ui.menu_button("Add to local playlist", |ui| {
             if ui.button("New playlist …").clicked() {
                 self.actions.push(Action::NewList(vec![track.id.clone()]));
@@ -430,9 +441,12 @@ impl View<'_> {
         self.covers.paint(ui, cover, image, false);
 
         let left = cover.right() + 12.0;
-        let width = rect.right() - left - 34.0;
+        let width = rect.right() - left - 64.0;
         match &track {
             Some(track) => {
+                let heart = pos2(rect.right() - 44.0, rect.top() + 12.0);
+                let id = ui.id().with("mini-herz");
+                self.heart(ui, id, heart, &track.id, 17.0, accent());
                 draw_text(ui, pos2(left, rect.top()), width, strong(&track.name, 14.0));
                 let artists: Vec<&str> = track
                     .artists

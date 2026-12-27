@@ -1,11 +1,12 @@
 //! Eigene Listen und gesperrte Titel oder Künstler. Beides liegt nur auf diesem PC,
-//! am Spotify-Konto wird nichts geändert.
+//! am Spotify-Konto wird nichts geändert. Einzig die Herzen kommen von dort.
 
 use std::{fs, io, path::Path};
 
 use serde_json::{Value, json};
 
 use crate::{
+    liked::Liked,
     model::{Named, Track},
     settings,
 };
@@ -63,6 +64,8 @@ impl Blocked {
 pub struct Library {
     pub lists: Vec<OwnList>,
     pub blocked: Blocked,
+    /// Wird nicht gespeichert, sondern bei jedem Start von Spotify geholt
+    pub liked: Liked,
 }
 
 impl Library {
@@ -128,6 +131,7 @@ impl Library {
                 .collect::<Option<Vec<_>>>()
         };
         Some(Self {
+            liked: Liked::default(),
             lists: value["listen"]
                 .as_array()?
                 .iter()

@@ -74,6 +74,8 @@ pub enum Command {
     /// Playlist mit ähnlichen Titeln öffnen
     Radio(String),
     NeedLyrics(String),
+    /// Herz bei Spotify setzen oder entfernen
+    Like(String, bool),
     Sleep(Sleep),
     /// Was ab jetzt übersprungen wird
     Block(Blocked),
@@ -110,6 +112,10 @@ pub enum Event {
     Player(PlayerState),
     Lyrics(String, Result<Option<Lyrics>, String>),
     Artist(Box<ArtistInfo>),
+    /// Alle Titel mit Herz
+    Liked(Vec<String>),
+    /// Das Herz ließ sich nicht ändern
+    LikeFailed(String, bool, String),
     Go(Route),
     Sound(Sound),
     /// Lautstärke wurde in einer anderen Spotify-App geändert
@@ -186,6 +192,7 @@ struct Worker {
     commands: UnboundedSender<Command>,
     http: reqwest::Client,
     image_slots: Arc<Semaphore>,
+    liking: Arc<tokio::sync::Mutex<()>>,
     session: Option<Session>,
     catalog: Option<Catalog>,
     soloist: UnboundedSender<Request>,
@@ -241,6 +248,7 @@ async fn run(
         commands: own_commands,
         http,
         image_slots: Arc::new(Semaphore::new(8)),
+        liking: Arc::default(),
         session: None,
         catalog: None,
         soloist,
@@ -465,6 +473,7 @@ impl Worker {
             }
             Command::Radio(id) => return self.radio(id),
             Command::NeedLyrics(id) => return self.load_lyrics(id),
+            Command::Like(id, on) => return self.like(id, on),
             Command::Quit(done) => {
                 self.note_listening(None);
                 self.save_session();
@@ -591,6 +600,7 @@ impl Worker {
         if !self.has_playlists.load(Ordering::Relaxed) {
             self.load_playlists();
         }
+        self.load_liked();
         if first {
             self.ui.send(Event::LoggedIn);
             for command in std::mem::take(&mut self.waiting) {
@@ -732,6 +742,40 @@ impl Worker {
                         return;
                     }
                 }
+            }
+        });
+    }
+
+    fn load_liked(&self) {
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        let ui = self.ui.clone();
+        tokio::spawn(async move {
+            // Ohne die Liste gibt es bis zur nächsten Verbindung keine Herzen.
+            if let Ok(ids) = catalog.liked_ids().await {
+                ui.send(Event::Liked(ids));
+            }
+        });
+    }
+
+    fn like(&self, id: String, on: bool) {
+        // Beim Testen bleibt das echte Konto unberührt.
+        if settings::is_test() {
+            log::warn!("Herz {id}: {on}");
+            return;
+        }
+        let ui = self.ui.clone();
+        let Some(catalog) = self.catalog.clone() else {
+            ui.send(Event::LikeFailed(id, on, NO_ANSWER.into()));
+            return;
+        };
+        let turn = self.liking.clone();
+        tokio::spawn(async move {
+            // Eins nach dem anderen, damit bei schnellen Klicks der letzte gilt
+            let _turn = turn.lock().await;
+            if let Err(message) = catalog.like(&id, on).await {
+                ui.send(Event::LikeFailed(id, on, message));
             }
         });
     }

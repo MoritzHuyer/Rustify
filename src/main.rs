@@ -17,7 +17,9 @@ mod history;
 mod icons;
 mod install;
 mod library;
+mod liked;
 mod media;
+mod meter;
 mod model;
 mod panel;
 mod playback;
@@ -324,12 +326,16 @@ impl App {
                     self.save_start();
                     self.playlists = Some(playlists);
                 }
-                Event::Page(page) => {
+                Event::Page(mut page) => {
                     self.fonts.cover(ctx, page.texts());
                     if page.route == Route::Home {
                         self.home_since = Some(Instant::now());
                         self.start.home = Some((*page).clone());
                         self.save_start();
+                    }
+                    if page.route == Route::Liked {
+                        self.library.liked.loaded(page.tracks.iter());
+                        self.library.liked.update(&mut page, true);
                     }
                     self.pages.insert(page.route.clone(), Ok(Rc::from(page)));
                 }
@@ -370,6 +376,12 @@ impl App {
                     {
                         *shown = Some(*info);
                     }
+                }
+                Event::Liked(ids) => self.library.liked.loaded(ids.iter()),
+                Event::LikeFailed(id, on, message) => {
+                    self.library.liked.undo(&id, on);
+                    self.notice = None;
+                    self.show_message(format!("Couldn't change Liked Songs. {message}"));
                 }
                 Event::Go(route) => self.go(route),
                 Event::Sound(sound) => self.setup.update(sound),
@@ -488,6 +500,9 @@ impl App {
             self.pages.insert(self.route.clone(), Ok(Rc::new(page)));
             return;
         }
+        if self.route == Route::Liked {
+            self.update_liked_page(true);
+        }
         if !matches!(self.pages.get(&self.route), Some(Ok(_))) {
             if self.pages.len() >= MAX_PAGES {
                 let recent: Vec<&Route> = self.back.iter().rev().take(MAX_PAGES / 3).collect();
@@ -496,6 +511,12 @@ impl App {
             }
             self.pages.remove(&self.route);
             self.send(Command::Open(self.route.clone()));
+        }
+    }
+
+    fn update_liked_page(&mut self, tidy: bool) {
+        if let Some(Ok(page)) = self.pages.get_mut(&Route::Liked) {
+            self.library.liked.update(Rc::make_mut(page), tidy);
         }
     }
 
@@ -847,6 +868,13 @@ impl App {
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
             actions.push(Action::ToggleMini);
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L))
+            && let Some(track) = &self.player.track
+            && self.library.liked.is_known()
+        {
+            let on = !self.library.liked.has(&track.id);
+            actions.push(Action::Like(track.id.clone(), on));
         }
         let leave = self.full && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if big && (leave || ctx.input(|i| i.key_pressed(egui::Key::F11))) {
@@ -1228,6 +1256,16 @@ impl App {
                 self.toggle_mini(ctx);
             }
             Action::ToggleFull => self.toggle_full(ctx),
+            Action::Like(id, on) => {
+                self.library.liked.set(&id, on);
+                self.update_liked_page(false);
+                self.notify(if on {
+                    "Added to Liked Songs.".into()
+                } else {
+                    "Removed from Liked Songs.".into()
+                });
+                self.send(Command::Like(id, on));
+            }
             Action::NewList(tracks) => {
                 self.dialog = Some(Dialog::Create {
                     name: String::new(),
@@ -1326,7 +1364,10 @@ impl App {
                         self.setup.open = true;
                         return;
                     }
-                    Command::Logout => self.recent.clear(),
+                    Command::Logout => {
+                        self.recent.clear();
+                        self.library.liked = Default::default();
+                    }
                     _ => {}
                 }
                 self.send(command);
@@ -1474,7 +1515,8 @@ impl eframe::App for App {
             self.save_volume_later(ctx);
         }
         if playing {
-            let pause = if brand::is_live() { 66 } else { 500 };
+            // 25 Bilder pro Sekunde reichen, damit das Logo flüssig wirkt.
+            let pause = if brand::is_live() { 40 } else { 500 };
             ctx.request_repaint_after(Duration::from_millis(pause));
         }
 

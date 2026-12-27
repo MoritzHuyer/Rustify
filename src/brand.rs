@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{self, Color32, Id, Painter, Pos2, Rect, Ui, Vec2, pos2, vec2};
 
-use crate::model::Mix;
+use crate::{meter, model::Mix};
 
 /// Die Balken auf einem Feld von 52 x 52: links, oben, Breite, Höhe
 const MARK: [[f32; 4]; 7] = [
@@ -18,8 +18,19 @@ const MARK: [[f32; 4]; 7] = [
     [42.0, 4.0, 10.0, 22.0],
     [42.0, 36.0, 10.0, 16.0],
 ];
-/// Wie weit sich jeder Balken bei Musik nach oben oder unten verlängern darf
-const SWING: [f32; 7] = [0.0, 6.0, 8.0, 7.0, 8.0, 6.0, -8.0];
+/// Kleinste und größte Höhe jedes Balkens als Equalizer und welcher Tonbereich ihn bewegt.
+/// Die Bereiche gehen von links (Bass) nach rechts (Höhen).
+const SWING: [(f32, f32, usize); 7] = [
+    (26.0, 52.0, 0),
+    (4.0, 19.0, 2),
+    (6.0, 29.0, 1),
+    (4.0, 19.0, 4),
+    (6.0, 29.0, 3),
+    (6.0, 28.0, 6),
+    (5.0, 17.0, 5),
+];
+/// Diese Balken stehen auf dem Boden, die anderen hängen von oben herab.
+const STANDING: [usize; 2] = [0, 6];
 
 static MOTION: AtomicBool = AtomicBool::new(true);
 static LIVE: AtomicBool = AtomicBool::new(false);
@@ -56,24 +67,32 @@ fn wave(time: f64, index: usize) -> f32 {
     ((a * 0.6 + b * 0.4) * 0.5 + 0.5) as f32
 }
 
+/// Die Lautstärken der laufenden Musik. Geht das Mithören nicht, bewegt es sich trotzdem.
+fn music(ui: &Ui) -> [f32; meter::COUNT] {
+    let time = ui.input(|i| i.time);
+    meter::levels().unwrap_or_else(|| std::array::from_fn(|index| wave(time, index)))
+}
+
+/// Das Logo. Solange Musik läuft, ist es ein Equalizer.
 pub fn mark(ui: &Ui, rect: Rect, color: Color32) {
     let scale = rect.width() / 52.0;
-    let time = ui.input(|i| i.time);
     let live = ui
         .ctx()
         .animate_bool_with_time(Id::new("zeichen-lebt"), is_live(), 0.4);
+    let music = if is_live() { music(ui) } else { [0.5; 7] };
     let radius = (2.0 * scale).max(0.7);
     for (index, [x, y, width, height]) in MARK.into_iter().enumerate() {
-        let more = SWING[index] * live * wave(time, index);
-        // Der letzte Balken steht auf dem Boden und wächst nach oben.
-        let (y, height) = if more < 0.0 {
-            (y - more * 0.8, height + more * 0.8)
+        let (low, high, band) = SWING[index];
+        let moved = egui::lerp(low..=high, music[band]);
+        let tall = egui::lerp(height..=moved, live);
+        let top = if STANDING.contains(&index) {
+            y + height - tall
         } else {
-            (y, height + more)
+            y
         };
         let bar = Rect::from_min_size(
-            rect.min + vec2(x, y) * scale,
-            vec2(width * scale, height * scale),
+            rect.min + vec2(x, top) * scale,
+            vec2(width * scale, tall * scale),
         );
         ui.painter().rect_filled(bar, radius, color);
     }
@@ -104,14 +123,13 @@ pub fn wordmark(ui: &Ui, left_middle: Pos2, height: f32) -> f32 {
 
 /// Vier kleine Balken neben dem laufenden Titel
 pub fn levels(ui: &Ui, center: Pos2, size: f32, color: Color32) {
-    let time = ui.input(|i| i.time);
+    let music = is_live().then(|| music(ui));
     let width = size / 5.6;
     let step = size / 3.7;
     for index in 0..4 {
-        let level = if is_live() {
-            0.25 + 0.75 * wave(time * 1.6, index + 2)
-        } else {
-            [0.45, 0.8, 0.6, 0.3][index]
+        let level = match music {
+            Some(music) => 0.15 + 0.85 * music[[0, 2, 4, 6][index]],
+            None => [0.45, 0.8, 0.6, 0.3][index],
         };
         let height = size * level;
         let left = center.x - size / 2.0 + index as f32 * step;

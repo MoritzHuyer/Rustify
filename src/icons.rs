@@ -10,6 +10,8 @@ pub enum Icon {
     Home,
     Record,
     Heart,
+    /// Noch ohne Herz: nur der Umriss
+    HeartEmpty,
     Chart,
     Play,
     Pause,
@@ -124,6 +126,18 @@ impl Icon {
                 area(&[[3.9, 11.6], [12.0, 7.0], [20.1, 11.6], [12.0, 20.4]]),
                 cut(bar(7.6, 0.0, 1.2, 24.0)),
                 cut(bar(15.2, 0.0, 1.2, 24.0)),
+            ],
+            Self::HeartEmpty => vec![
+                disc(7.2, 8.6, 5.4),
+                disc(16.8, 8.6, 5.4),
+                area(&[[3.9, 11.6], [12.0, 7.0], [20.1, 11.6], [12.0, 20.4]]),
+                cut(disc(7.2, 8.6, 3.3)),
+                cut(disc(16.8, 8.6, 3.3)),
+                // Dieselbe Form, 2,1 schmaler
+                cut(add(Shape::Area(
+                    points(&[[3.9, 11.6], [12.0, 7.0], [20.1, 11.6], [12.0, 20.4]]),
+                    -1.2,
+                ))),
             ],
             Self::Levels => columns([
                 [9.0, 15.0],
@@ -376,10 +390,11 @@ fn to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 28] = [
+    const ALL: [Icon; 29] = [
         Icon::Home,
         Icon::Record,
         Icon::Heart,
+        Icon::HeartEmpty,
         Icon::Chart,
         Icon::Play,
         Icon::Pause,
@@ -432,7 +447,7 @@ mod tests {
     #[ignore]
     fn icon_sheet() {
         let path = std::env::var("RUSTIFY_SHEET").unwrap();
-        let (width, height) = (7 * 150, 4 * 110);
+        let (width, height) = (7 * 150, 5 * 110);
         let mut image = image::GrayImage::from_pixel(width, height, image::Luma([28]));
         for (index, icon) in ALL.into_iter().enumerate() {
             let (left, top) = ((index % 7) * 150 + 10, (index / 7) * 110 + 10);

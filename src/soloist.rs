@@ -20,7 +20,7 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite};
 
-use crate::{model::Named, settings};
+use crate::{meter, model::Named, settings};
 
 /// Offizielle Download-Adresse aus der Anleitung von Spotify.
 const DOWNLOAD_URL: &str =
@@ -293,6 +293,7 @@ impl Supervisor {
         if let (Some(job), Some(handle)) = (&self.job, child.raw_handle()) {
             let _ = job.assign_process(handle as isize);
         }
+        meter::set_process(child.id().unwrap_or_default());
         Ok(child)
     }
 

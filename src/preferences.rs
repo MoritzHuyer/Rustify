@@ -78,7 +78,7 @@ impl App {
                     }
                 },
             );
-            let hint = "Moving bars and soft transitions";
+            let hint = "The logo moves to the music, pages fade in softly";
             row(ui, "Animations", hint, |ui| {
                 toggle(ui, &mut self.prefs.motion);
             });
@@ -232,6 +232,7 @@ fn shortcuts(ui: &mut Ui) {
             ("Ctrl + Right", "Next song"),
             ("Ctrl + Left", "Previous song"),
             ("Ctrl + F", "Search"),
+            ("Ctrl + L", "Like the current song"),
             ("Ctrl + M", "Mini player"),
             ("F11", "Full screen with lyrics"),
             ("Ctrl + ,", "Settings"),

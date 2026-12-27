@@ -81,6 +81,8 @@ pub const WEAK: Color32 = Color32::from_gray(150);
 pub const HOVER: Color32 = Color32::from_gray(42);
 
 const ROW_HEIGHT: f32 = 54.0;
+/// Platz rechts in jeder Titelzeile für Herz und Länge
+const TRACK_END: f32 = 96.0;
 const CARD_WIDTH: f32 = 156.0;
 const SMALL_CARD: f32 = 122.0;
 
@@ -90,6 +92,8 @@ pub enum Action {
     Back,
     Forward,
     /// Zwischen großem Fenster und Mini-Player wechseln
+    /// Herz setzen oder entfernen
+    Like(String, bool),
     ToggleMini,
     /// Vollbild mit großem Cover und Songtext
     ToggleFull,
@@ -895,7 +899,7 @@ impl View<'_> {
             left = cover.right() + 12.0;
         }
 
-        let right = rect.right() - 62.0;
+        let right = rect.right() - TRACK_END;
         let show_album = !is_album && rect.width() > 560.0;
         let title_end = if show_album {
             left + (right - left) * 0.58
@@ -922,6 +926,12 @@ impl View<'_> {
                 weak(&track.album.name, 13.0),
                 Route::Album(track.album.id.clone()),
             );
+        }
+        // Auf "Liked Songs" hat fast alles ein Herz, da reicht es beim Darüberfahren.
+        let special = self.library.liked.has(&track.id) != (page.route == Route::Liked);
+        if hovered || special {
+            let center = pos2(rect.right() - 76.0, rect.center().y);
+            self.heart(ui, id.with("herz"), center, &track.id, 17.0, accent());
         }
         ui.painter().text(
             pos2(rect.right() - 14.0, rect.center().y),
@@ -951,6 +961,49 @@ impl View<'_> {
             }
         }
         response.context_menu(|ui| self.track_menu(ui, &track, &page.route));
+    }
+
+    /// Herz-Knopf für einen Titel. `color`: Farbe, wenn er schon eins hat.
+    pub fn heart(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        center: egui::Pos2,
+        track: &str,
+        size: f32,
+        color: Color32,
+    ) {
+        let liked = &self.library.liked;
+        if !liked.is_known() {
+            return;
+        }
+        let on = liked.has(track);
+        let area = brand::square(center, size + 14.0);
+        titlebar::control(area);
+        let response = ui
+            .interact(area, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if on {
+                "Remove from Liked Songs"
+            } else {
+                "Add to Liked Songs"
+            });
+        // Beim Setzen hüpft es kurz.
+        let part = brand::fade(ui.ctx(), id.with((track, "an")), on);
+        let jump = if on {
+            (part * std::f32::consts::PI).sin() * 0.3
+        } else {
+            0.0
+        };
+        let (icon, color) = match (on, response.hovered()) {
+            (true, _) => (Icon::Heart, color),
+            (false, true) => (Icon::HeartEmpty, Color32::WHITE),
+            (false, false) => (Icon::HeartEmpty, Color32::from_white_alpha(150)),
+        };
+        icon.paint(ui.painter(), center, (size * (1.0 + jump)).round(), color);
+        if response.clicked() {
+            self.actions.push(Action::Like(track.into(), !on));
+        }
     }
 
     // ---------- Playerleiste ----------
@@ -991,7 +1044,16 @@ impl View<'_> {
                 panel.toggle(Panel::Song);
             }
             let left = cover.right() + 12.0;
-            let width = rect.left() + side - left;
+            let heart = pos2(rect.left() + side - 14.0, rect.center().y);
+            let width = heart.x - 22.0 - left;
+            self.heart(
+                ui,
+                ui.id().with("laeuft-herz"),
+                heart,
+                &track.id,
+                19.0,
+                accent(),
+            );
             let id = ui.id().with("laeuft");
             let route = Route::Album(track.album.id.clone());
             let top = rect.center().y - 20.0;
@@ -1321,7 +1383,7 @@ fn track_columns(ui: &mut Ui, page: &Page) {
     let y = rect.center().y - 2.0;
     let is_album = matches!(page.route, Route::Album(_));
     let left = rect.left() + if is_album { 50.0 } else { 102.0 };
-    let right = rect.right() - 62.0;
+    let right = rect.right() - TRACK_END;
     let text = |x: f32, align: Align2, label: &str| {
         let font = FontId::proportional(12.5);
         ui.painter().text(pos2(x, y), align, label, font, WEAK);
