@@ -377,6 +377,9 @@ impl View<'_> {
         if ui.button("Go to album").clicked() {
             self.go(Route::Album(track.album.id.clone()));
         }
+        if ui.button("Song details").clicked() {
+            self.actions.push(Action::Details(track.clone()));
+        }
         ui.separator();
         if *route == Route::Mix(Mix::Discover) && ui.button("Not for me").clicked() {
             self.actions.push(Action::Dismiss(track.id.clone()));
@@ -404,6 +407,30 @@ impl View<'_> {
         if ui.button("Copy link").clicked() {
             ui.ctx()
                 .copy_text(format!("https://open.spotify.com/track/{}", track.id));
+        }
+    }
+
+    /// Was unten rechts keinen eigenen Knopf braucht
+    pub fn more_menu(&mut self, ui: &mut Ui) {
+        ui.set_min_width(190.0);
+        if ui
+            .add(egui::Button::new("Full screen").shortcut_text("F11"))
+            .clicked()
+        {
+            self.actions.push(Action::ToggleFull);
+        }
+        if ui
+            .add(egui::Button::new("Mini player").shortcut_text("Ctrl+M"))
+            .clicked()
+        {
+            self.actions.push(Action::ToggleMini);
+        }
+        ui.separator();
+        ui.menu_button("Sleep timer", |ui| self.sleep_menu(ui));
+        if let Some(track) = &self.player.track
+            && ui.button("Song details").clicked()
+        {
+            self.actions.push(Action::Details(track.clone()));
         }
     }
 

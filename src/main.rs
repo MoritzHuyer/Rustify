@@ -4,12 +4,14 @@
 // Im fertigen Programm kein schwarzes Konsolenfenster anzeigen.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autopilot;
 mod brand;
 mod cache;
 mod catalog;
 mod charts;
 mod covers;
 mod desktop;
+mod details;
 mod dialogs;
 mod discover;
 mod filter;
@@ -48,6 +50,7 @@ use std::{
 };
 
 use covers::Covers;
+use details::Details;
 use dialogs::{Answer, Dialog};
 use eframe::egui;
 use filter::Filter;
@@ -166,6 +169,7 @@ struct App {
     recent: Recent,
     home_since: Option<Instant>,
     dialog: Option<Dialog>,
+    details: Option<Details>,
     tracks: HashMap<String, Arc<Track>>,
     requested: HashSet<String>,
     covers: Covers,
@@ -181,6 +185,9 @@ struct App {
     /// Welche Seite seit wann zu sehen ist, damit sie weich erscheint
     shown: Option<(Route, bool, Instant)>,
     prefs: Prefs,
+    autopilot: autopilot::Config,
+    /// Gerade offene Programme zum Auswählen, und seit wann diese Liste gilt
+    open_programs: Option<(Instant, Vec<(String, String)>)>,
     autostart: bool,
     /// Ohne Fenster gestartet und seitdem noch nicht geöffnet
     start_hidden: bool,
@@ -231,6 +238,8 @@ impl App {
         desktop::show_tray(prefs.background || start_hidden, &cc.egui_ctx, &commands);
         let start_hidden = start_hidden && desktop::has_tray();
         eframe::START_HIDDEN.store(start_hidden, std::sync::atomic::Ordering::Relaxed);
+        let autopilot = autopilot::Config::load();
+        autopilot::configure(autopilot.clone(), &commands);
         let library = Library::load();
         let _ = commands.send(Command::Block(library.blocked.clone()));
         let route = if search.is_empty() {
@@ -270,6 +279,8 @@ impl App {
             back: Vec::new(),
             forward: Vec::new(),
             pages,
+            autopilot,
+            open_programs: None,
             playlists: start.playlists.clone(),
             start,
             offline: false,
@@ -281,6 +292,7 @@ impl App {
             },
             home_since: None,
             dialog: None,
+            details: None,
             tracks: HashMap::new(),
             requested: HashSet::new(),
             fonts: Fonts::default(),
@@ -341,6 +353,7 @@ impl App {
                     }
                     self.prepare_lists(ctx);
                 }
+                Event::Scene(name) => self.notify(format!("Autopilot: your music for {name}")),
                 Event::Playlists(playlists) => {
                     self.fonts
                         .cover(ctx, playlists.iter().map(|card| card.title.as_str()));
@@ -354,6 +367,9 @@ impl App {
                         self.home_since = Some(Instant::now());
                         self.start.home = Some((*page).clone());
                         self.save_start();
+                    }
+                    if page.route == Route::Artists {
+                        self.library.followed.update_cards(&mut page);
                     }
                     if page.route == Route::Liked {
                         self.library.liked.loaded(page.tracks.iter());
@@ -400,12 +416,26 @@ impl App {
                     }
                 }
                 Event::Liked(ids) => self.library.liked.loaded(ids.iter()),
+                Event::Followed(ids) => self.library.followed.loaded(ids.iter()),
+                Event::FollowFailed(id, on, message) => {
+                    self.library.followed.undo(&id, on);
+                    self.pages.remove(&Route::Artists);
+                    self.notice = None;
+                    self.show_message(format!("Couldn't change your artists. {message}"));
+                }
                 Event::LikeFailed(id, on, message) => {
                     self.library.liked.undo(&id, on);
                     self.notice = None;
                     self.show_message(format!("Couldn't change Liked Songs. {message}"));
                 }
-                Event::Go(route) => self.go(route),
+                Event::Details(id, result) => {
+                    if let Some(details) = &mut self.details
+                        && details.track.id == id
+                    {
+                        details.result = Some(result);
+                    }
+                }
+                Event::Go(route) => self.leave_full_and_go(ctx, route),
                 Event::Sound(sound) => self.setup.update(sound),
                 Event::Update(state) => self.update_changed(state),
                 Event::Volume(volume) => {
@@ -843,6 +873,14 @@ impl App {
         }
     }
 
+    /// Im Vollbild wäre von der neuen Seite nichts zu sehen.
+    fn leave_full_and_go(&mut self, ctx: &egui::Context, route: Route) {
+        if self.full {
+            self.toggle_full(ctx);
+        }
+        self.go(route);
+    }
+
     fn toggle_full(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as Window;
         self.full = !self.full;
@@ -933,7 +971,8 @@ impl App {
             let on = !self.library.liked.has(&track.id);
             actions.push(Action::Like(track.id.clone(), on));
         }
-        let leave = self.full && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let leave =
+            self.full && self.details.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if big && (leave || ctx.input(|i| i.key_pressed(egui::Key::F11))) {
             actions.push(Action::ToggleFull);
         }
@@ -1312,7 +1351,7 @@ impl App {
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
-            Action::Go(route) => self.go(route),
+            Action::Go(route) => self.leave_full_and_go(ctx, route),
             Action::Back => self.go_back(),
             Action::Forward => self.go_forward(),
             Action::ToggleMini => {
@@ -1322,6 +1361,16 @@ impl App {
                 self.toggle_mini(ctx);
             }
             Action::ToggleFull => self.toggle_full(ctx),
+            Action::Follow(artist, on) => {
+                self.library.followed.set(&artist.id, on);
+                self.pages.remove(&Route::Artists);
+                self.notify(if on {
+                    format!("You're following {}.", artist.name)
+                } else {
+                    format!("You're no longer following {}.", artist.name)
+                });
+                self.send(Command::Follow(artist.id, on));
+            }
             Action::Like(id, on) => {
                 self.library.liked.set(&id, on);
                 self.update_liked_page(false);
@@ -1339,6 +1388,10 @@ impl App {
                 }
                 self.notify("Got it. You'll see less like this.".into());
                 self.send(Command::Dismiss(id));
+            }
+            Action::Details(track) => {
+                self.send(Command::NeedDetails(track.id.clone()));
+                self.details = Some(Details::new(track));
             }
             Action::NewPicks => {
                 self.pages.remove(&Route::Mix(Mix::Discover));
@@ -1445,6 +1498,7 @@ impl App {
                     Command::Logout => {
                         self.recent.clear();
                         self.library.liked = Default::default();
+                        self.library.followed = Default::default();
                     }
                     _ => {}
                 }
@@ -1588,6 +1642,11 @@ impl eframe::App for App {
                 self.send(Command::Sound(request));
             }
             self.show_dialog(ctx);
+            if let Some(details) = &self.details
+                && !details.show(ctx, &mut self.covers, &mut actions)
+            {
+                self.details = None;
+            }
             self.search_while_typing(ctx);
             self.show_error(ctx);
             self.save_volume_later(ctx);

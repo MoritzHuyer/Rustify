@@ -274,6 +274,10 @@ pub fn load_volume() -> f32 {
 }
 
 pub fn save_volume(volume: f32) {
+    // Die Lautstärke liegt nicht im Testordner, darum bleibt sie beim Testen, wie sie ist.
+    if is_test() {
+        return;
+    }
     write(VOLUME, &format!("{volume:.2}"));
 }
 

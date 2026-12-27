@@ -116,6 +116,20 @@ fn local_time(at: u64) -> OffsetDateTime {
     time.to_offset(UtcOffset::local_offset_at(time).unwrap_or(UtcOffset::UTC))
 }
 
+/// Zum Beispiel "27 Dec 2026"
+pub fn format_date(date: time::Date) -> String {
+    let month = date.month().to_string();
+    format!("{} {} {}", date.day(), &month[..3], date.year())
+}
+
+/// Wie oft ein Titel lief und an welchem Tag zuletzt
+pub fn plays_of(plays: &[Play], id: &str) -> (usize, String) {
+    let last = by_track(plays).get(id).copied();
+    last.map_or((0, String::new()), |(count, at)| {
+        (count, format_date(local_time(at).date()))
+    })
+}
+
 /// Welche Tageszeit ist gerade?
 pub fn daytime() -> Daytime {
     Daytime::at(local_time(now()).hour())
@@ -196,6 +210,14 @@ mod tests {
         assert_eq!(habits.streak, 3);
         assert_eq!(habits_at(&plays, 0, 14 * DAY, utc).streak, 0);
         assert_eq!(habits_at(&[], 0, DAY, utc), Habits::default());
+    }
+
+    #[test]
+    fn knows_how_often_a_song_was_played() {
+        // Mittags, damit es in jeder Zeitzone derselbe Tag ist
+        let plays = parse("43200\ta\t60000\n129600\ta\t60000\n50000\tb\t60000");
+        assert_eq!(plays_of(&plays, "a"), (2, "2 Jan 1970".into()));
+        assert_eq!(plays_of(&plays, "c"), (0, String::new()));
     }
 
     #[test]

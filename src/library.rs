@@ -66,6 +66,8 @@ pub struct Library {
     pub blocked: Blocked,
     /// Wird nicht gespeichert, sondern bei jedem Start von Spotify geholt
     pub liked: Liked,
+    /// Künstler, denen man folgt, genauso
+    pub followed: Liked,
 }
 
 impl Library {
@@ -132,6 +134,7 @@ impl Library {
         };
         Some(Self {
             liked: Liked::default(),
+            followed: Liked::default(),
             lists: value["listen"]
                 .as_array()?
                 .iter()

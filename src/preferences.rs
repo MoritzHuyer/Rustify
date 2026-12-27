@@ -2,11 +2,15 @@
 
 use eframe::egui::{self, Align, Color32, Layout, Sense, Ui, Vec2, pos2, vec2};
 
+use std::time::{Duration, Instant};
+
 use crate::{
-    App, brand, desktop,
+    App,
+    autopilot::{self, Reaction, Scene},
+    brand, desktop,
     dialogs::Dialog,
     install,
-    model::{Route, plural, plural_titles},
+    model::{Mix, Route, plural, plural_titles},
     settings::{self, LOUDNESS},
     soloist::{Request, Status},
     ui::{self, Action, TEXT, accent, strong, weak},
@@ -30,6 +34,7 @@ impl App {
                 let before = self.prefs.clone();
                 self.look(ui);
                 self.playing(ui, actions);
+                self.autopilot(ui);
                 self.program(ui);
                 self.updates(ui);
                 self.data(ui);
@@ -166,6 +171,152 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Alles zum Autopiloten. Solange er aus ist, steht hier nur der Schalter.
+    fn autopilot(&mut self, ui: &mut Ui) {
+        let before = self.autopilot.clone();
+        card(ui, "Autopilot", |ui| {
+            let hint = "Makes room when someone talks and plays your own music for a game";
+            row(ui, "Use Autopilot", hint, |ui| {
+                toggle(ui, &mut self.autopilot.on);
+            });
+            if !self.autopilot.on {
+                return;
+            }
+            // Der Stand ändert sich auch, ohne dass jemand die Maus bewegt.
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            let status = autopilot::status();
+            let name = autopilot::pretty;
+            let now = match (&status.paused_by, &status.lowered_by, &status.scene) {
+                (Some(by), _, _) => format!("Paused for {}", name(by)),
+                (_, Some(by), _) => format!("Quieter for {}", name(by)),
+                (_, _, Some(scene)) => format!("{scene} is open"),
+                _ => "Nothing to do".into(),
+            };
+            row(ui, "Right now", &now, |_| {});
+            row(ui, "Quieter means", "How loud the music stays", |ui| {
+                percent(ui, "leiser", &mut self.autopilot.quiet, 90.0);
+            });
+
+            section(
+                ui,
+                "When these apps make a sound",
+                "Rustify only checks how loud an app is. It never listens in or records.",
+            );
+            let mut programs = status.programs;
+            programs.extend(self.autopilot.programs.keys().cloned());
+            if programs.is_empty() {
+                ui.label(weak("Apps show up here once they play sound.", 13.0));
+            }
+            for program in programs {
+                let old = self.autopilot.reaction(&program);
+                let mut reaction = old;
+                row(ui, &name(&program), &program, |ui| {
+                    let label = Reaction::ALL.iter().find(|(value, _)| *value == old);
+                    egui::ComboBox::from_id_salt(("reaktion", &program))
+                        .selected_text(label.map_or("", |(_, label)| label))
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for (value, label) in Reaction::ALL {
+                                ui.selectable_value(&mut reaction, value, label);
+                            }
+                        });
+                });
+                if reaction != old {
+                    self.autopilot.programs.insert(program, reaction);
+                }
+            }
+
+            section(
+                ui,
+                "Music for a game or app",
+                "Starts when you open it. Close it and your old music comes back.",
+            );
+            self.scenes(ui);
+        });
+        if self.autopilot != before {
+            if let Err(error) = self.autopilot.save() {
+                self.show_message(format!("Couldn't save your settings: {error}"));
+            }
+            autopilot::configure(self.autopilot.clone(), &self.commands);
+        }
+    }
+
+    fn scenes(&mut self, ui: &mut Ui) {
+        let mut choices = vec![
+            (Route::Liked, "Liked Songs".to_string()),
+            (Route::Mix(Mix::Discover), "Discover".to_string()),
+        ];
+        let own = self.library.lists.iter();
+        choices.extend(own.map(|list| (Route::Own(list.id.clone()), list.name.clone())));
+        let playlists = self.playlists.iter().flatten();
+        choices.extend(playlists.map(|card| (card.route.clone(), card.title.clone())));
+
+        let mut remove = None;
+        for (index, scene) in self.autopilot.scenes.iter_mut().enumerate() {
+            wide_row(ui, 312.0, &scene.name, &scene.program, |ui| {
+                // Auswahlfelder sitzen etwas tiefer als Knöpfe, so stehen alle auf einer Linie.
+                let (place, _) = ui.allocate_exact_size(vec2(72.0, 26.0), Sense::hover());
+                let button = egui::Button::new("Remove");
+                if ui.put(place.translate(vec2(0.0, 4.0)), button).clicked() {
+                    remove = Some(index);
+                }
+                percent(ui, ("spiel", index), &mut scene.volume, 78.0);
+                const KEEP: &str = "Same music";
+                let chosen = scene.music.as_ref().map_or(KEEP, |(_, name)| name);
+                egui::ComboBox::from_id_salt(("musik", index))
+                    .selected_text(chosen)
+                    .width(130.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut scene.music, None, KEEP);
+                        for choice in &choices {
+                            ui.selectable_value(&mut scene.music, Some(choice.clone()), &choice.1);
+                        }
+                    });
+            });
+        }
+        if let Some(index) = remove {
+            self.autopilot.scenes.remove(index);
+        }
+
+        row(
+            ui,
+            "Add a game or app",
+            "Open it first, then pick it here",
+            |ui| {
+                ui.menu_button("Add", |ui| {
+                    let fresh = |at: &Instant| at.elapsed() < Duration::from_secs(2);
+                    if !self.open_programs.as_ref().is_some_and(|(at, _)| fresh(at)) {
+                        self.open_programs = Some((Instant::now(), autopilot::open_programs()));
+                    }
+                    let scenes = &mut self.autopilot.scenes;
+                    let open = self.open_programs.iter().flat_map(|(_, list)| list);
+                    let new: Vec<_> = open
+                        .filter(|(program, _)| scenes.iter().all(|scene| scene.program != *program))
+                        .collect();
+                    if new.is_empty() {
+                        ui.label(weak("No other apps are open.", 13.0));
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for (program, name) in new {
+                                if ui.button(name).on_hover_text(program).clicked() {
+                                    scenes.push(Scene {
+                                        program: program.clone(),
+                                        name: name.clone(),
+                                        music: None,
+                                        volume: 1.0,
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+            },
+        );
     }
 
     fn program(&mut self, ui: &mut Ui) {
@@ -338,11 +489,36 @@ fn card(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// Überschrift innerhalb einer Karte
+fn section(ui: &mut Ui, title: &str, hint: &str) {
+    ui.add_space(4.0);
+    ui.separator();
+    ui.label(strong(title, 14.5));
+    ui.label(weak(hint, 12.5));
+}
+
+/// Auswahl in Zehnerschritten
+fn percent(ui: &mut Ui, id: impl std::hash::Hash, value: &mut f32, width: f32) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(format!("{:.0} %", *value * 100.0))
+        .width(width)
+        .show_ui(ui, |ui| {
+            for step in (1..=10).rev() {
+                let step = step as f32 / 10.0;
+                ui.selectable_value(value, step, format!("{:.0} %", step * 100.0));
+            }
+        });
+}
+
 /// Links Name und Erklärung, rechts der Schalter.
 fn row(ui: &mut Ui, title: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
-    const CONTROL: f32 = 230.0;
+    wide_row(ui, 230.0, title, hint, control);
+}
+
+/// `space`: Platz für alles, was rechts steht
+fn wide_row(ui: &mut Ui, space: f32, title: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - CONTROL).max(120.0);
+        let width = (ui.available_width() - space).max(120.0);
         ui.allocate_ui_with_layout(vec2(width, 40.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 1.0;

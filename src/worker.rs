@@ -24,11 +24,13 @@ use tokio::sync::{
 };
 
 use crate::{
-    cache,
+    autopilot, cache,
     catalog::Catalog,
     history,
-    library::Blocked,
-    model::{ArtistInfo, Card, Lyrics, Mix, Named, Page, PlayerState, Route, Sleep, Track},
+    library::{self, Blocked},
+    model::{
+        ArtistInfo, Card, Lyrics, Mix, Named, Page, PlayerState, Route, Sleep, SongDetails, Track,
+    },
     playback::{NO_TRACKS, Playback},
     settings,
     soloist::{self, Item, Message, Request, Sound, Status, command_with},
@@ -76,8 +78,11 @@ pub enum Command {
     /// Playlist mit ähnlichen Titeln öffnen
     Radio(String),
     NeedLyrics(String),
+    NeedDetails(String),
     /// Herz bei Spotify setzen oder entfernen
     Like(String, bool),
+    /// Einem Künstler folgen oder nicht mehr
+    Follow(String, bool),
     /// Dieser Vorschlag gefällt nicht
     Dismiss(String),
     /// Andere Vorschläge für die Seite "Discover"
@@ -99,6 +104,13 @@ pub enum Command {
     Volume(f32),
     ToggleShuffle,
     CycleRepeat,
+    /// Der Autopilot hält die Musik an oder lässt sie weiterlaufen.
+    AutoPause(bool),
+    /// Ein Spiel oder Programm mit eigener Musik wurde geöffnet (Name und Musik).
+    SceneStart(String, Option<Route>),
+    SceneMusic(Vec<String>),
+    /// Es wurde wieder geschlossen.
+    SceneEnd,
     /// Einrichtung von Soloist (Schlüssel, Download, Neustart)
     Sound(Request),
     /// Nach einer neuen Version suchen. `true`: auf Knopfdruck, dann werden auch Fehler gezeigt
@@ -120,11 +132,18 @@ pub enum Event {
     Player(PlayerState),
     Lyrics(String, Result<Option<Lyrics>, String>),
     Artist(Box<ArtistInfo>),
+    /// Titelnummer und was darüber bekannt ist
+    Details(String, Result<Box<SongDetails>, String>),
     /// Alle Titel mit Herz
     Liked(Vec<String>),
     /// Das Herz ließ sich nicht ändern
     LikeFailed(String, bool, String),
+    /// Alle Künstler, denen man folgt
+    Followed(Vec<String>),
+    FollowFailed(String, bool, String),
     Go(Route),
+    /// Der Autopilot spielt jetzt die Musik für dieses Programm.
+    Scene(String),
     Update(update::State),
     Sound(Sound),
     /// Lautstärke wurde in einer anderen Spotify-App geändert
@@ -187,6 +206,13 @@ struct Listening {
     since: Instant,
 }
 
+/// Was lief, bevor der Autopilot die Musik für ein Spiel gestartet hat
+struct Before {
+    session: Option<serde_json::Value>,
+    track: Option<Arc<Track>>,
+    playing: bool,
+}
+
 /// Erst startet Rustify in Ruhe, dann wird nach einer neuen Version gesucht.
 const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(15);
 const UPDATE_CHECK: Duration = Duration::from_secs(60 * 60);
@@ -219,6 +245,8 @@ struct Worker {
     /// Titel, deren Künstler schon nachgeschlagen werden
     checking: HashSet<String>,
     sleep_at: Option<Instant>,
+    /// Ein Programm mit eigener Musik ist offen. Innen `None`: Danach soll nichts zurückkommen.
+    scene: Option<Option<Before>>,
     volume: u8,
     /// Hierher melden sich die Anmeldungen, die nebenher laufen
     logins: UnboundedSender<(u32, Result<Session, LoginError>)>,
@@ -274,6 +302,7 @@ async fn run(
         blocked: Blocked::default(),
         checking: HashSet::new(),
         sleep_at: None,
+        scene: None,
         volume: (settings::load_volume() * 100.0).round() as u8,
         logins,
         login: 0,
@@ -313,12 +342,16 @@ async fn run(
             }
             _ = sleep_until(worker.sleep_at) => {
                 worker.sleep_at = None;
+                autopilot::stay_paused();
                 if !worker.playback.paused {
                     worker.playback.toggle_pause(Instant::now());
                 }
                 worker.sync().await;
             }
-            _ = connection_check.tick() => worker.reconnect_if_lost(),
+            _ = connection_check.tick() => {
+                worker.reconnect_if_lost();
+                worker.tell_autopilot();
+            }
             _ = update_check.tick() => {
                 if settings::Prefs::load().updates {
                     worker.check_update(false);
@@ -467,6 +500,8 @@ impl Worker {
                 | Command::Radio(_)
                 | Command::NeedLyrics(_)
                 | Command::NeedArtist(_)
+                | Command::NeedDetails(_)
+                | Command::NewPicks
         );
         if needs_catalog && self.catalog.is_none() {
             self.waiting.push(command);
@@ -477,7 +512,10 @@ impl Worker {
                 self.log_in(true);
                 return;
             }
-            Command::Logout => self.logout(),
+            Command::Logout => {
+                self.scene = None;
+                self.logout();
+            }
             Command::Open(route) => return self.open(route),
             Command::NewPicks => return self.new_picks(),
             Command::CheckUpdate(by_hand) => return self.check_update(by_hand),
@@ -499,7 +537,9 @@ impl Worker {
             }
             Command::Radio(id) => return self.radio(id),
             Command::NeedLyrics(id) => return self.load_lyrics(id),
+            Command::NeedDetails(id) => return self.load_details(id),
             Command::Like(id, on) => return self.like(id, on),
+            Command::Follow(id, on) => return self.follow(id, on),
             Command::Quit(done) => {
                 self.note_listening(None);
                 self.save_session();
@@ -513,8 +553,12 @@ impl Worker {
             Command::Play {
                 tracks,
                 start: None,
-            } => self.play_from_start(tracks).await,
+            } => {
+                self.keep_music();
+                self.play_from_start(tracks).await;
+            }
             Command::Play { tracks, start } => {
+                self.keep_music();
                 self.remember_heard();
                 self.playback.start(tracks, start, now);
             }
@@ -538,6 +582,15 @@ impl Worker {
                     self.playback.toggle_pause(now);
                 }
             }
+            Command::AutoPause(paused) => {
+                let ready = paused || self.sound.status == Status::Ready;
+                if ready && paused != self.playback.paused {
+                    self.playback.toggle_pause(now);
+                }
+            }
+            Command::SceneStart(name, music) => return self.start_scene(name, music),
+            Command::SceneMusic(tracks) => self.play_scene(tracks).await,
+            Command::SceneEnd => self.end_scene(),
             Command::Next => self.playback.next(now),
             Command::Previous => self.playback.previous(now),
             Command::Seek(position_ms) => self.playback.seek(position_ms, now),
@@ -556,6 +609,96 @@ impl Worker {
             Command::CycleRepeat => self.playback.queue.cycle_repeat(),
         }
         self.sync().await;
+    }
+
+    // ---------- Autopilot ----------
+
+    fn tell_autopilot(&self) {
+        autopilot::set_playing(self.track.is_some() && !self.playback.paused);
+        autopilot::set_ready(self.catalog.is_some() && self.sound.status == Status::Ready);
+    }
+
+    /// Der Nutzer hat selbst etwas ausgesucht. Das bleibt auch nach dem Spiel an.
+    fn keep_music(&mut self) {
+        if let Some(before) = &mut self.scene {
+            *before = None;
+        }
+    }
+
+    fn start_scene(&mut self, name: String, music: Option<Route>) {
+        self.scene = Some(None);
+        let (Some(route), Some(catalog)) = (music, self.catalog.clone()) else {
+            return;
+        };
+        let (ui, commands) = (self.ui.clone(), self.commands.clone());
+        tokio::spawn(async move {
+            let tracks = match route {
+                // Eigene Listen gibt es nur auf diesem PC.
+                Route::Own(id) => {
+                    let library = library::Library::load();
+                    let list = library.list(&id).map(|list| list.tracks.clone());
+                    list.ok_or_else(|| "This playlist doesn't exist anymore.".to_string())
+                }
+                route => catalog.page(route).await.map(|page| page.queue()),
+            };
+            match tracks {
+                Ok(tracks) if tracks.is_empty() => ui.send(Event::Error(NO_TRACKS.into())),
+                Ok(tracks) => {
+                    let _ = commands.send(Command::SceneMusic(tracks));
+                    ui.send(Event::Scene(name));
+                }
+                Err(message) => ui.send(Event::Error(message)),
+            }
+        });
+    }
+
+    async fn play_scene(&mut self, tracks: Vec<String>) {
+        // Inzwischen wieder geschlossen
+        if self.scene.is_none() || self.sound.status != Status::Ready {
+            return;
+        }
+        let before = Before {
+            session: self.playback.save(Instant::now()),
+            track: self.track.clone().filter(|_| !self.guessed),
+            playing: self.track.is_some() && !self.playback.paused,
+        };
+        // Der Wechsel kommt nicht vom Nutzer, darum zählt er nicht als übersprungen.
+        self.note_listening(None);
+        self.play_from_start(tracks).await;
+        self.scene = Some(Some(before));
+    }
+
+    fn end_scene(&mut self) {
+        let Some(Some(before)) = self.scene.take() else {
+            return;
+        };
+        // Inzwischen kommt die Musik aus einer anderen Spotify-App.
+        if self.playback.external_item().is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let playing = !self.playback.paused;
+        let Some(session) = before.session else {
+            if playing {
+                self.playback.toggle_pause(now);
+            }
+            return;
+        };
+        self.note_listening(None);
+        let stop_after = self.playback.stop_after;
+        let resume = playing && before.playing;
+        if resume {
+            self.playback.stop();
+        } else {
+            self.stop_music();
+        }
+        self.playback.restore(&session, now);
+        self.playback.stop_after = stop_after;
+        self.track = before.track;
+        self.guessed = false;
+        if resume {
+            self.playback.toggle_pause(now);
+        }
     }
 
     // ---------- Anmeldung ----------
@@ -828,11 +971,37 @@ impl Worker {
         let Some(catalog) = self.catalog.clone() else {
             return;
         };
-        let ui = self.ui.clone();
+        let (own, ui) = (catalog.clone(), self.ui.clone());
         tokio::spawn(async move {
             // Ohne die Liste gibt es bis zur nächsten Verbindung keine Herzen.
-            if let Ok(ids) = catalog.liked_ids().await {
+            if let Ok(ids) = own.liked_ids().await {
                 ui.send(Event::Liked(ids));
+            }
+        });
+        let ui = self.ui.clone();
+        tokio::spawn(async move {
+            if let Ok(ids) = catalog.followed_ids().await {
+                ui.send(Event::Followed(ids));
+            }
+        });
+    }
+
+    fn follow(&self, id: String, on: bool) {
+        // Beim Testen bleibt das echte Konto unberührt.
+        if settings::is_test() {
+            log::warn!("Folgen {id}: {on}");
+            return;
+        }
+        let ui = self.ui.clone();
+        let Some(catalog) = self.catalog.clone() else {
+            ui.send(Event::FollowFailed(id, on, NO_ANSWER.into()));
+            return;
+        };
+        let turn = self.liking.clone();
+        tokio::spawn(async move {
+            let _turn = turn.lock().await;
+            if let Err(message) = catalog.follow(&id, on).await {
+                ui.send(Event::FollowFailed(id, on, message));
             }
         });
     }
@@ -855,6 +1024,17 @@ impl Worker {
             if let Err(message) = catalog.like(&id, on).await {
                 ui.send(Event::LikeFailed(id, on, message));
             }
+        });
+    }
+
+    fn load_details(&self, id: String) {
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        let ui = self.ui.clone();
+        tokio::spawn(async move {
+            let details = catalog.details(&id).await.map(Box::new);
+            ui.send(Event::Details(id, details));
         });
     }
 
@@ -1095,6 +1275,7 @@ impl Worker {
             self.ui.send(Event::Error(message));
         }
         self.update_track().await;
+        self.tell_autopilot();
         self.note_listening(self.track.clone());
         self.ui.send(Event::Player(PlayerState {
             track: self.track.clone(),

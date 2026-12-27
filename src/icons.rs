@@ -9,6 +9,7 @@ use eframe::egui::{
 pub enum Icon {
     Home,
     Compass,
+    Person,
     Record,
     Heart,
     /// Noch ohne Herz: nur der Umriss
@@ -27,7 +28,7 @@ pub enum Icon {
     Microphone,
     Queue,
     Moon,
-    Mini,
+    More,
     Full,
     Faders,
     Back,
@@ -165,6 +166,12 @@ impl Icon {
                 ])),
                 disc(12.0, 12.0, 1.4),
             ],
+            Self::Person => vec![
+                disc(12.0, 7.2, 4.8),
+                bar(3.4, 16.2, 4.8, 5.4),
+                bar(9.6, 14.2, 4.8, 7.4),
+                bar(15.8, 16.2, 4.8, 5.4),
+            ],
             Self::Record => vec![
                 disc(12.0, 12.0, 9.8),
                 cut(disc(12.0, 12.0, 4.4)),
@@ -245,19 +252,10 @@ impl Icon {
                 bar(2.3, 18.4, 13.0, 3.0),
             ],
             Self::Moon => vec![disc(11.4, 12.6, 9.2), cut(disc(15.8, 8.2, 7.6))],
-            Self::Mini => vec![
-                line(
-                    &[
-                        [3.4, 5.2],
-                        [20.6, 5.2],
-                        [20.6, 18.8],
-                        [3.4, 18.8],
-                        [3.4, 5.2],
-                    ],
-                    2.2,
-                ),
-                cut(bar(9.6, 10.2, 14.4, 13.8)),
-                bar(11.4, 12.0, 10.3, 8.0),
+            Self::More => vec![
+                disc(4.4, 12.0, 2.6),
+                disc(12.0, 12.0, 2.6),
+                disc(19.6, 12.0, 2.6),
             ],
             Self::Full => vec![
                 line(&[[3.6, 9.0], [3.6, 3.6], [9.0, 3.6]], 2.5),
@@ -401,9 +399,10 @@ fn to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 30] = [
+    const ALL: [Icon; 31] = [
         Icon::Home,
         Icon::Compass,
+        Icon::Person,
         Icon::Record,
         Icon::Heart,
         Icon::HeartEmpty,
@@ -421,7 +420,7 @@ mod tests {
         Icon::Microphone,
         Icon::Queue,
         Icon::Moon,
-        Icon::Mini,
+        Icon::More,
         Icon::Full,
         Icon::Faders,
         Icon::Back,

@@ -10,6 +10,8 @@ pub enum Route {
     Home,
     Search(String),
     Liked,
+    /// Künstler, denen man folgt
+    Artists,
     /// Neue Alben und Singles der eigenen Künstler
     News,
     /// Rückblick: was auf diesem PC gehört wurde
@@ -33,6 +35,7 @@ impl Route {
                 | Route::Search(_)
                 | Route::Stats(_)
                 | Route::News
+                | Route::Artists
                 | Route::Blocked
                 | Route::Settings
         )
@@ -187,6 +190,28 @@ impl Track {
     }
 }
 
+/// Was das Fenster "Song details" zeigt
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SongDetails {
+    pub id: String,
+    /// "Album", "Single" oder "EP"
+    pub kind: &'static str,
+    /// Der wievielte Titel darauf und wie viele es sind
+    pub number: usize,
+    pub total: usize,
+    pub released: String,
+    pub label: String,
+    pub copyright: String,
+    /// Auf ganz Spotify, falls bekannt
+    pub streams: Option<u64>,
+    /// 0 bis 100
+    pub popularity: u32,
+    pub explicit: bool,
+    /// Wie oft in Rustify gehört
+    pub plays: usize,
+    pub last_played: String,
+}
+
 /// Kachel mit Bild, z. B. ein Album.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Card {
@@ -218,7 +243,8 @@ pub struct Page {
     pub before: Vec<Section>,
     pub tracks_title: String,
     pub tracks: Arc<Vec<String>>,
-    /// Warum ein Titel vorgeschlagen wird (Titelnummer und eigene Künstler, die dazu passen)
+    /// Text neben einem Titel statt des Albums: bei Vorschlägen die eigenen Künstler, zu denen
+    /// er passt, bei Künstlern und Alben die Streams
     #[serde(default)]
     pub notes: HashMap<String, String>,
     /// Wird nach `tracks` weitergespielt, aber nicht angezeigt

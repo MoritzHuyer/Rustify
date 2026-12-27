@@ -93,14 +93,17 @@ pub enum Action {
     Go(Route),
     Back,
     Forward,
-    /// Zwischen großem Fenster und Mini-Player wechseln
     /// Herz setzen oder entfernen
     Like(String, bool),
+    Follow(Named, bool),
     /// Dieser Vorschlag gefällt nicht
     Dismiss(String),
     /// Andere Vorschläge holen
     NewPicks,
+    /// Zwischen großem Fenster und Mini-Player wechseln
     ToggleMini,
+    /// Fenster mit allem Wissenswerten zu einem Titel
+    Details(Arc<Track>),
     /// Vollbild mit großem Cover und Songtext
     ToggleFull,
     /// Eigene Listen (Nummer der Liste, Titelnummern)
@@ -664,6 +667,12 @@ impl View<'_> {
                     id: id.clone(),
                     name: page.title.clone(),
                 };
+                let followed = &self.library.followed;
+                if followed.is_known() {
+                    let on = followed.has(id);
+                    let label = if on { "Following" } else { "Follow" };
+                    buttons.push((label, Action::Follow(artist.clone(), !on)));
+                }
                 buttons.push((label, Action::BlockArtist(artist)));
             }
             _ => {}
@@ -684,7 +693,11 @@ impl View<'_> {
         if cards.is_empty() {
             return;
         }
-        heading(ui, title);
+        if title.is_empty() {
+            ui.add_space(16.0);
+        } else {
+            heading(ui, title);
+        }
         ui.push_id(title, |ui| {
             let gap = 8.0;
             let room = ui.available_width() + gap;
@@ -909,8 +922,8 @@ impl View<'_> {
         }
 
         let right = rect.right() - TRACK_END;
-        let show_album = !is_album && rect.width() > 560.0;
-        let title_end = if show_album {
+        let has_column = middle_column(page).is_some() && rect.width() > 560.0;
+        let title_end = if has_column {
             left + (right - left) * 0.58
         } else {
             right
@@ -926,16 +939,15 @@ impl View<'_> {
         draw_text(ui, pos2(left, rect.top() + 9.0), width, title);
         let line = pos2(left, rect.top() + 29.0);
         self.artist_links(ui, id.with("kuenstler"), line, width, &track.artists, 12.5);
-        if let Some(note) = page.notes.get(&track.id) {
-            if show_album {
-                let top = pos2(title_end, rect.top() + 18.0);
-                draw_text(ui, top, right - title_end - 26.0, weak(note, 13.0));
-            }
-            if hovered {
-                let center = pos2(rect.right() - 107.0, rect.center().y);
-                self.dismiss(ui, id.with("weg"), center, &track.id);
-            }
-        } else if show_album {
+        if hovered && page.route == Route::Mix(Mix::Discover) {
+            let center = pos2(rect.right() - 107.0, rect.center().y);
+            self.dismiss(ui, id.with("weg"), center, &track.id);
+        }
+        if has_column && !page.notes.is_empty() {
+            let note = page.notes.get(&track.id).map_or("", String::as_str);
+            let top = pos2(title_end, rect.top() + 18.0);
+            draw_text(ui, top, right - title_end - 26.0, weak(note, 13.0));
+        } else if has_column {
             self.link(
                 ui,
                 id.with("album"),
@@ -1078,6 +1090,7 @@ impl View<'_> {
             if response.clicked() {
                 panel.toggle(Panel::Song);
             }
+            response.context_menu(|ui| self.track_menu(ui, track, &Route::Home));
             let left = cover.right() + 12.0;
             let heart = pos2(rect.left() + side - 14.0, rect.center().y);
             let width = heart.x - 22.0 - left;
@@ -1195,8 +1208,23 @@ impl View<'_> {
             self.run(Command::Seek((value * duration as f32) as u32));
         }
 
-        // Rechts: Songtext, Warteschlange, Einschlaf-Timer, Mini-Player und Lautstärke
-        let width = (side - 214.0).clamp(46.0, 110.0);
+        // Rechts: Songtext, Warteschlange, Weiteres und Lautstärke. Der Einschlaf-Timer
+        // zeigt sich nur, solange er läuft.
+        #[derive(PartialEq)]
+        enum Tool {
+            Lyrics,
+            Queue,
+            Timer,
+            More,
+        }
+        let mut tools = vec![Tool::Lyrics, Tool::Queue];
+        if player.sleep != Sleep::Off {
+            tools.push(Tool::Timer);
+        }
+        tools.push(Tool::More);
+        let gaps = (tools.len() - 1) as f32;
+        let gap = ((side - 142.0) / gaps).clamp(34.0, 44.0);
+        let width = (side - 92.0 - gap * gaps).clamp(50.0, 110.0);
         let bar = Rect::from_center_size(
             pos2(rect.right() - 14.0 - width / 2.0, rect.center().y),
             vec2(width, 16.0),
@@ -1206,54 +1234,58 @@ impl View<'_> {
             volume if volume < 0.4 => Icon::Quiet,
             _ => Icon::Loud,
         };
-        let place = pos2(bar.left() - 20.0, bar.center().y);
-        icon.paint(ui.painter(), place, 18.0, Color32::from_gray(190));
-        let tools = [
-            (
-                Icon::Microphone,
-                "Lyrics".to_string(),
-                *panel == Panel::Lyrics,
-            ),
-            (Icon::Queue, "Queue".to_string(), *panel == Panel::Queue),
-            (
-                Icon::Moon,
-                sleep_hint(player.sleep),
-                player.sleep != Sleep::Off,
-            ),
-            (Icon::Mini, "Mini player (stays on top)".to_string(), false),
-            (
-                Icon::Full,
-                "Full screen with lyrics (F11)".to_string(),
-                false,
-            ),
-        ];
-        for (index, (icon, hint, on)) in tools.into_iter().enumerate() {
-            let x = bar.left() - 48.0 - (4 - index) as f32 * 32.0;
-            let id = ui.id().with(("werkzeug", index));
-            let button = icon_button(
-                ui,
-                id,
-                pos2(x, rect.center().y),
-                icon,
-                &hint,
-                18.0,
-                on,
-                true,
-            );
-            match index {
-                0 if button.clicked() => panel.toggle(Panel::Lyrics),
-                1 if button.clicked() => panel.toggle(Panel::Queue),
-                2 => {
+        let speaker = pos2(bar.left() - 20.0, bar.center().y);
+        for (index, tool) in tools.into_iter().enumerate() {
+            let (icon, hint, on) = match tool {
+                Tool::Lyrics => (Icon::Microphone, "Lyrics".into(), *panel == Panel::Lyrics),
+                Tool::Queue => (Icon::Queue, "Queue".into(), *panel == Panel::Queue),
+                Tool::Timer => (Icon::Moon, sleep_hint(player.sleep), true),
+                Tool::More => (Icon::More, "More".to_string(), false),
+            };
+            let x = bar.left() - 62.0 - (gaps - index as f32) * gap;
+            let center = pos2(x, rect.center().y);
+            let id = ui.id().with(("werkzeug", icon));
+            let button = icon_button(ui, id, center, icon, &hint, 18.0, on, true);
+            match tool {
+                Tool::Lyrics if button.clicked() => panel.toggle(Panel::Lyrics),
+                Tool::Queue if button.clicked() => panel.toggle(Panel::Queue),
+                Tool::Timer => {
                     egui::Popup::menu(&button).show(|ui| self.sleep_menu(ui));
                 }
-                3 if button.clicked() => self.actions.push(Action::ToggleMini),
-                4 if button.clicked() => self.actions.push(Action::ToggleFull),
+                Tool::More => {
+                    egui::Popup::menu(&button).show(|ui| self.more_menu(ui));
+                }
                 _ => {}
             }
         }
         let (response, value) = slider(ui, "lautstaerke", bar, *volume, true);
         response.on_hover_text("Volume");
-        if let Some(value) = value {
+        let mute = icon_button(
+            ui,
+            ui.id().with("stumm"),
+            speaker,
+            icon,
+            if *volume > 0.0 { "Mute" } else { "Unmute" },
+            18.0,
+            false,
+            true,
+        );
+        // Nach dem Stummschalten wieder so laut wie vorher
+        let before = Id::new("lautstaerke-vorher");
+        let value = if mute.clicked() {
+            Some(if *volume > 0.0 {
+                ui.data_mut(|data| data.insert_temp(before, *volume));
+                0.0
+            } else {
+                ui.data(|data| data.get_temp(before)).unwrap_or(0.5)
+            })
+        } else {
+            value.or_else(|| {
+                let area = mute.rect.union(bar.expand2(vec2(8.0, 12.0)));
+                scrolled(ui, area).map(|step| (*volume + step).clamp(0.0, 1.0))
+            })
+        };
+        if let Some(value) = value.filter(|value| value != volume) {
             *volume = value;
             self.run(Command::Volume(value));
         }
@@ -1262,12 +1294,13 @@ impl View<'_> {
 }
 
 /// Die festen Seiten in der Seitenleiste
-fn places() -> [(Icon, &'static str, Route); 5] {
+fn places() -> [(Icon, &'static str, Route); 6] {
     [
         (Icon::Home, "Home", Route::Home),
-        (Icon::Compass, "Discover", Route::Mix(Mix::Discover)),
-        (Icon::Record, "New releases", Route::News),
         (Icon::Heart, "Liked Songs", Route::Liked),
+        (Icon::Compass, "Discover", Route::Mix(Mix::Discover)),
+        (Icon::Person, "Artists", Route::Artists),
+        (Icon::Record, "New releases", Route::News),
         (Icon::Chart, "Recap", Route::Stats(Period::Month)),
     ]
 }
@@ -1413,6 +1446,16 @@ fn play_button(
     response.on_hover_text(hint)
 }
 
+/// Was zwischen Titel und Länge steht
+fn middle_column(page: &Page) -> Option<&'static str> {
+    match page.route {
+        Route::Mix(Mix::Discover) => Some("Because you like"),
+        _ if !page.notes.is_empty() => Some("Streams"),
+        Route::Album(_) => None,
+        _ => Some("Album"),
+    }
+}
+
 /// Kopfzeile über den Titeln
 fn track_columns(ui: &mut Ui, page: &Page) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
@@ -1426,12 +1469,9 @@ fn track_columns(ui: &mut Ui, page: &Page) {
     };
     text(rect.left() + 24.0, Align2::CENTER_CENTER, "#");
     text(left, Align2::LEFT_CENTER, "Title");
-    if !is_album && rect.width() > 560.0 {
-        let label = if page.notes.is_empty() {
-            "Album"
-        } else {
-            "Because you like"
-        };
+    if rect.width() > 560.0
+        && let Some(label) = middle_column(page)
+    {
         text(left + (right - left) * 0.58, Align2::LEFT_CENTER, label);
     }
     text(rect.right() - 14.0, Align2::RIGHT_CENTER, "Time");
@@ -1501,6 +1541,24 @@ pub fn icon_button(
     response.on_hover_text(hint)
 }
 
+/// Mausrad über dieser Fläche: 5 % je Raste, mit dem Touchpad entsprechend feiner
+fn scrolled(ui: &Ui, area: Rect) -> Option<f32> {
+    if !ui.rect_contains_pointer(area) {
+        return None;
+    }
+    let step: f32 = ui.input(|input| {
+        let wheel = input.events.iter().map(|event| match event {
+            egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                egui::MouseWheelUnit::Point => delta.y / 50.0,
+                _ => delta.y,
+            },
+            _ => 0.0,
+        });
+        wheel.sum()
+    });
+    (step != 0.0).then_some(step * 0.05)
+}
+
 /// Schmaler Schieberegler. Liefert den neuen Wert (0 bis 1), solange er bewegt wird.
 pub fn slider(
     ui: &Ui,
@@ -1541,7 +1599,7 @@ pub fn slider(
     (response, moved)
 }
 
-fn format_time(ms: u32) -> String {
+pub fn format_time(ms: u32) -> String {
     let seconds = ms / 1000;
     match seconds / 3600 {
         0 => format!("{}:{:02}", seconds / 60, seconds % 60),

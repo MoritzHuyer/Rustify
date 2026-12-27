@@ -41,7 +41,7 @@ use windows::{
 };
 use windows_registry::CURRENT_USER;
 
-use crate::{install, settings::Prefs, titlebar, worker::Command};
+use crate::{autopilot, install, settings::Prefs, titlebar, worker::Command};
 
 /// Daran erkennt Windows das Programm, z. B. in der Medienanzeige.
 const APP_ID: &str = "Rustify.Player";
@@ -246,6 +246,7 @@ pub fn save_before_exit(commands: &UnboundedSender<Command>) {
     let (done, finished) = mpsc::channel();
     let _ = commands.send(Command::Quit(done));
     let _ = finished.recv_timeout(Duration::from_millis(700));
+    autopilot::shut_down();
 }
 
 // ---------- Autostart ----------

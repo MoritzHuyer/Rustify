@@ -65,9 +65,11 @@ impl View<'_> {
                 let (cover, response) = ui.allocate_exact_size(Vec2::splat(width), Sense::click());
                 self.covers
                     .paint_sized(ui, cover, track.cover_large.as_deref(), false, true);
-                if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                let response = response.on_hover_cursor(CursorIcon::PointingHand);
+                if response.clicked() {
                     self.go(Route::Album(track.album.id.clone()));
                 }
+                response.context_menu(|ui| self.track_menu(ui, track, &Route::Home));
                 ui.add_space(10.0);
                 let (line, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
                 headline(ui, line.min, width - 38.0, &track.name, 20.0);
@@ -210,6 +212,8 @@ impl View<'_> {
         );
         self.covers
             .paint_sized(ui, cover, track.cover_large.as_deref(), false, true);
+        ui.interact(cover, ui.id().with("gross-bild"), Sense::click())
+            .context_menu(|ui| self.track_menu(ui, track, &Route::Home));
         let line = pos2(cover.left(), cover.bottom() + 20.0);
         headline(ui, line, size - 56.0, &track.name, 30.0);
         let heart = pos2(cover.right() - 18.0, line.y + 28.0);

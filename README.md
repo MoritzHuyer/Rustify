@@ -17,6 +17,9 @@ while it sits idle.
 - **Home that changes** with the time of day, your recent music, daily mixes and new releases from your artists
 - **Discover**: 40 new songs a day that fit your taste. It learns from your likes, from what you
   finish and what you skip, tells you why it picked a song, and all of that is worked out on your PC
+- **Autopilot** (off by default): the music gets quieter when someone talks on Discord, pauses for videos, and every game can have its own playlist and volume. Rustify only checks which apps are open and how loud they are. It never listens in or records.
+- **Follow artists** and find them all on one page
+- **Real stream counts** on artist and album pages, and song details with a right-click on any cover
 - **Updates itself**: looks for new versions every hour, checks the download and installs it at the next start
 - **A logo that listens**: its bars are an equalizer for the song that is playing
 - **Song panel** with cover, synced lyrics, queue and similar artists

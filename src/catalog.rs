@@ -10,6 +10,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use librespot_core::{SpotifyUri, session::Session, spotify_id::SpotifyId};
 use librespot_metadata::{
     self as metadata, Metadata,
+    album::AlbumType,
     image::{ImageSize, Images},
 };
 use librespot_protocol::{
@@ -17,7 +18,7 @@ use librespot_protocol::{
     extension_kind::ExtensionKind,
     playlist4_external::{MetaItem, SelectedListContent},
 };
-use protobuf::{CodedOutputStream, EnumOrUnknown, Message};
+use protobuf::{CodedInputStream, CodedOutputStream, EnumOrUnknown, Message, rt::WireType};
 use reqwest::{
     Method,
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue},
@@ -28,8 +29,8 @@ use crate::{
     history,
     library::Blocked,
     model::{
-        ArtistInfo, Card, Lyrics, Mix, Named, Page, Period, Route, Section, Track, plural,
-        plural_titles,
+        ArtistInfo, Card, Lyrics, Mix, Named, Page, Period, Route, Section, SongDetails, Track,
+        plural, plural_titles,
     },
     taste::song_name,
 };
@@ -44,6 +45,7 @@ const MIX: usize = 50;
 const MIN_PLAYED: usize = 6;
 const DAY: u64 = 24 * 60 * 60;
 const SIMILAR_WAIT: Duration = Duration::from_millis(1500);
+const STREAMS_WAIT: Duration = Duration::from_millis(1500);
 
 type TrackCache = Arc<Mutex<HashMap<String, Arc<Track>>>>;
 
@@ -73,6 +75,7 @@ impl Catalog {
             Route::Search(query) => self.search(route, &query).await,
             Route::Liked => self.liked(route).await,
             Route::News => self.news().await,
+            Route::Artists => self.followed_artists().await,
             Route::Stats(period) => self.stats(period).await,
             Route::Mix(Mix::Discover) => self.discover(false).await,
             Route::Mix(mix) => self.mix(mix).await,
@@ -612,19 +615,77 @@ impl Catalog {
     pub async fn like(&self, id: &str, on: bool) -> Result<(), String> {
         let uri = track_uri(id).and_then(|uri| uri.to_uri().ok());
         let uri = uri.ok_or("This song can't be saved.")?;
-        let body = like_request(&self.session.username(), &uri, on, history::now());
+        let user = self.session.username();
+        let body = write_request(&user, "collection", &uri, on, history::now());
+        self.collection("write", &body).await.map(drop)
+    }
+
+    /// Folgt einem Künstler oder nicht mehr.
+    pub async fn follow(&self, id: &str, on: bool) -> Result<(), String> {
+        parse_id(id)?;
+        let uri = format!("spotify:artist:{id}");
+        let user = self.session.username();
+        let body = write_request(&user, "artist", &uri, on, history::now());
+        self.collection("write", &body).await.map(drop)
+    }
+
+    /// Wem man auf Spotify folgt, zuletzt Gefolgte zuerst
+    pub async fn followed_ids(&self) -> Result<Vec<String>, String> {
+        let mut found: Vec<(i32, String)> = Vec::new();
+        let mut next = String::new();
+        // Mehr als ein paar Tausend Künstler hat niemand, das schützt vor einer Endlosschleife.
+        for _ in 0..20 {
+            let request = page_request(&self.session.username(), "artist", &next);
+            let answer = self.collection("paging", &request).await?;
+            let (items, token) = read_page(&answer).ok_or("Couldn't read your artists.")?;
+            found.extend(items);
+            if token.is_empty() || token == next {
+                break;
+            }
+            next = token;
+        }
+        found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        Ok(found.into_iter().map(|(_, id)| id).collect())
+    }
+
+    async fn followed_artists(&self) -> Result<Page, String> {
+        let ids = self.followed_ids().await?;
+        let uris: Vec<SpotifyUri> = ids
+            .iter()
+            .filter_map(|id| parse_id(id).ok())
+            .map(|id| SpotifyUri::Artist { id })
+            .collect();
+        let loaded: HashMap<String, metadata::Artist> =
+            self.batch(ExtensionKind::ARTIST_V4, &uris).await?;
+        let cards = ids.into_iter().filter_map(|id| {
+            let artist = loaded.get(&id)?;
+            Some(Card {
+                route: Route::Artist(id),
+                title: artist.name.clone(),
+                subtitle: "Artist".into(),
+                image: portrait(artist),
+                round: true,
+            })
+        });
+        let mut page = Page::new(Route::Artists, "", "Artists");
+        page.after = vec![Section {
+            title: String::new(),
+            cards: cards.collect(),
+            max_rows: usize::MAX,
+        }];
+        Ok(page)
+    }
+
+    /// Fragt oder ändert, was im Spotify-Konto gespeichert ist.
+    async fn collection(&self, what: &str, body: &[u8]) -> Result<Vec<u8>, String> {
         let format = HeaderValue::from_static("application/vnd.collection-v2.spotify.proto");
         let headers = HeaderMap::from_iter([(CONTENT_TYPE, format.clone()), (ACCEPT, format)]);
+        let path = format!("/collection/v2/{what}");
         self.session
             .spclient()
-            .request(
-                &Method::POST,
-                "/collection/v2/write",
-                Some(headers),
-                Some(&body),
-            )
+            .request(&Method::POST, &path, Some(headers), Some(body))
             .await
-            .map(drop)
+            .map(|bytes| bytes.to_vec())
             .map_err(load_error)
     }
 
@@ -684,6 +745,7 @@ impl Catalog {
                 .for_country(&self.session.country())
                 .iter(),
         ));
+        page.notes = self.stream_notes(&page.tracks).await;
         page.more_tracks = track_ids(albums.iter().flat_map(|(_, album)| album.tracks()));
         page.after = vec![
             Section {
@@ -740,6 +802,49 @@ impl Catalog {
         })
     }
 
+    pub async fn details(&self, id: &str) -> Result<SongDetails, String> {
+        let missing = || "Couldn't load the details.".to_string();
+        let uri = track_uri(id).ok_or_else(missing)?;
+        let tracks = self
+            .batch::<metadata::Track>(ExtensionKind::TRACK_V4, &[uri])
+            .await?;
+        let track = tracks.into_values().next().ok_or_else(missing)?;
+        let (own, album) = ([id.to_string()], [track.album.id.clone()]);
+        let (streams, albums) = futures_util::join!(
+            self.streams(&own),
+            self.batch::<metadata::Album>(ExtensionKind::ALBUM_V4, &album)
+        );
+        let album = albums?.into_values().next().ok_or_else(missing)?;
+        let ids = track_ids(album.tracks());
+        let (plays, last_played) = history::plays_of(&history::load(), id);
+        Ok(SongDetails {
+            id: id.into(),
+            kind: match album.album_type {
+                AlbumType::SINGLE => "Single",
+                AlbumType::EP => "EP",
+                AlbumType::COMPILATION => "Compilation",
+                _ => "Album",
+            },
+            // Manche Titel haben auf dem Album eine andere Nummer. Dann gilt, was am Titel steht.
+            number: ids
+                .iter()
+                .position(|other| other == id)
+                .map_or(track.number.max(0) as usize, |index| index + 1),
+            total: ids.len(),
+            released: release_date(album.date.as_utc().date()),
+            label: album.label.clone(),
+            copyright: album
+                .copyrights
+                .first()
+                .map_or(String::new(), |copyright| copyright.text.clone()),
+            streams: streams.get(id).copied(),
+            popularity: track.popularity.clamp(0, 100) as u32,
+            explicit: track.is_explicit,
+            plays,
+            last_played,
+        })
+    }
+
     async fn album(&self, route: Route, id: &str) -> Result<Page, String> {
         let uri = SpotifyUri::Album { id: parse_id(id)? };
         let album = metadata::Album::get(&self.session, &uri)
@@ -747,6 +852,7 @@ impl Catalog {
             .map_err(load_error)?;
         let tracks = track_ids(album.tracks());
         let mut page = Page::new(route, "Album", album.name.clone());
+        page.notes = self.stream_notes(&tracks).await;
         page.artists = named_artists(&album.artists);
         page.subtitle = format!("{} · {}", album.date.year(), plural_titles(tracks.len()));
         page.image = image_url(&album.covers, ImageSize::DEFAULT);
@@ -826,6 +932,41 @@ impl Catalog {
         kind: ExtensionKind,
         uris: &[SpotifyUri],
     ) -> Result<HashMap<String, T>, String> {
+        let parse = |(uri, bytes): (SpotifyUri, Vec<u8>)| {
+            let message = T::Message::parse_from_bytes(&bytes).ok()?;
+            Some((uri.to_id().ok()?, T::parse(&message, &uri).ok()?))
+        };
+        let loaded = self.raw_batch(kind, uris).await?;
+        Ok(loaded.into_iter().filter_map(parse).collect())
+    }
+
+    /// Wie oft diese Titel auf Spotify gehört wurden. Was Spotify nicht verrät, fehlt.
+    async fn streams(&self, ids: &[String]) -> HashMap<String, u64> {
+        let uris: Vec<SpotifyUri> = ids.iter().filter_map(|id| track_uri(id)).collect();
+        let loading = self.raw_batch(ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT, &uris);
+        // Die Zahlen sind eine Zugabe, darauf wartet eine Seite nicht lange.
+        let loaded = tokio::time::timeout(STREAMS_WAIT, loading).await;
+        let parse =
+            |(uri, bytes): (SpotifyUri, Vec<u8>)| Some((uri.to_id().ok()?, stream_count(&bytes)?));
+        let loaded = loaded
+            .unwrap_or_else(|_| Ok(Vec::new()))
+            .unwrap_or_default();
+        loaded.into_iter().filter_map(parse).collect()
+    }
+
+    /// Dasselbe als fertiger Text für die Spalte neben den Titeln
+    async fn stream_notes(&self, ids: &[String]) -> HashMap<String, String> {
+        let streams = self.streams(ids).await;
+        let text = |(id, count)| (id, with_commas(count));
+        streams.into_iter().map(text).collect()
+    }
+
+    /// Fragt eine Art von Infos zu vielen Dingen auf einmal ab.
+    async fn raw_batch(
+        &self,
+        kind: ExtensionKind,
+        uris: &[SpotifyUri],
+    ) -> Result<Vec<(SpotifyUri, Vec<u8>)>, String> {
         let request = |chunk: &[SpotifyUri]| {
             let entity_request = chunk
                 .iter()
@@ -856,29 +997,43 @@ impl Catalog {
             .buffer_unordered(4)
             .try_collect()
             .await?;
-        let mut result = HashMap::with_capacity(uris.len());
-        for response in responses {
-            for data in response
-                .extended_metadata
-                .iter()
-                .flat_map(|list| &list.extension_data)
-            {
-                let Some(content) = data.extension_data.as_ref() else {
-                    continue;
-                };
-                let Ok(uri) = SpotifyUri::from_uri(&data.entity_uri) else {
-                    continue;
-                };
-                let Ok(message) = T::Message::parse_from_bytes(&content.value) else {
-                    continue;
-                };
-                if let (Ok(id), Ok(item)) = (uri.to_id(), T::parse(&message, &uri)) {
-                    result.insert(id, item);
-                }
-            }
-        }
-        Ok(result)
+        let answers = responses
+            .into_iter()
+            .flat_map(|response| response.extended_metadata)
+            .flat_map(|list| list.extension_data);
+        Ok(answers
+            .filter_map(|data| {
+                let content = data.extension_data.into_option()?;
+                Some((SpotifyUri::from_uri(&data.entity_uri).ok()?, content.value))
+            })
+            .collect())
     }
+}
+
+/// Die Zahl der Streams steht in Feld 3 der Antwort.
+fn stream_count(bytes: &[u8]) -> Option<u64> {
+    let mut input = CodedInputStream::from_bytes(bytes);
+    while let Some(tag) = input.read_raw_tag_or_eof().ok()? {
+        // Feldnummer und Art: 3 << 3 | 0
+        if tag == 24 {
+            return input.read_uint64().ok().filter(|count| *count > 0);
+        }
+        input.skip_field(WireType::new(tag & 7)?).ok()?;
+    }
+    None
+}
+
+/// 1234567 wird zu "1,234,567".
+pub fn with_commas(number: u64) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 /// Playlist-Kachel aus der Übersicht. `None`: Name, Bild oder Titel fehlen dort.
@@ -937,28 +1092,72 @@ fn track_uri(id: &str) -> Option<SpotifyUri> {
     parse_id(id).ok().map(|id| SpotifyUri::Track { id })
 }
 
-/// Nachricht im Format von Spotify (WriteRequest aus collection2v2.proto)
-fn like_request(user: &str, uri: &str, on: bool, now: u64) -> Vec<u8> {
-    let write = |fill: &dyn Fn(&mut CodedOutputStream) -> protobuf::Result<()>| {
-        let mut bytes = Vec::new();
-        let mut out = CodedOutputStream::vec(&mut bytes);
-        // In den Speicher zu schreiben kann nicht fehlschlagen.
-        let _ = fill(&mut out).and_then(|()| out.flush());
-        drop(out);
-        bytes
-    };
-    let item = write(&|out| {
+fn encode(fill: impl Fn(&mut CodedOutputStream) -> protobuf::Result<()>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut out = CodedOutputStream::vec(&mut bytes);
+    // In den Speicher zu schreiben kann nicht fehlschlagen.
+    let _ = fill(&mut out).and_then(|()| out.flush());
+    drop(out);
+    bytes
+}
+
+/// Bitte an Spotify, etwas im Konto zu speichern oder zu entfernen. `set`: "collection" für
+/// Lieblingssongs, "artist" für Künstler, denen man folgt
+fn write_request(user: &str, set: &str, uri: &str, on: bool, now: u64) -> Vec<u8> {
+    let item = encode(|out| {
         out.write_string(1, uri)?;
         out.write_int32(2, now as i32)?;
         if on { Ok(()) } else { out.write_bool(3, true) }
     });
     let number: String = (0..16).map(|_| fastrand::digit(16)).collect();
-    write(&|out| {
+    encode(|out| {
         out.write_string(1, user)?;
-        out.write_string(2, "collection")?;
+        out.write_string(2, set)?;
         out.write_bytes(3, &item)?;
         out.write_string(4, &number)
     })
+}
+
+fn page_request(user: &str, set: &str, next: &str) -> Vec<u8> {
+    encode(|out| {
+        out.write_string(1, user)?;
+        out.write_string(2, set)?;
+        if !next.is_empty() {
+            out.write_string(3, next)?;
+        }
+        out.write_int32(4, 300)
+    })
+}
+
+/// Künstler (seit wann und Nummer) und das Zeichen für die nächste Seite
+fn read_page(bytes: &[u8]) -> Option<(Vec<(i32, String)>, String)> {
+    let (mut items, mut next) = (Vec::new(), String::new());
+    let mut input = CodedInputStream::from_bytes(bytes);
+    while let Some(tag) = input.read_raw_tag_or_eof().ok()? {
+        match tag {
+            // Feld 1: ein Eintrag, Feld 2: nächste Seite
+            10 => items.extend(read_item(&input.read_bytes().ok()?)?),
+            18 => next = input.read_string().ok()?,
+            _ => input.skip_field(WireType::new(tag & 7)?).ok()?,
+        }
+    }
+    Some((items, next))
+}
+
+/// `Some(None)`: kein Künstler oder schon entfernt
+fn read_item(bytes: &[u8]) -> Option<Option<(i32, String)>> {
+    let (mut uri, mut at, mut removed) = (String::new(), 0, false);
+    let mut input = CodedInputStream::from_bytes(bytes);
+    while let Some(tag) = input.read_raw_tag_or_eof().ok()? {
+        match tag {
+            10 => uri = input.read_string().ok()?,
+            16 => at = input.read_int32().ok()?,
+            24 => removed = input.read_bool().ok()?,
+            _ => input.skip_field(WireType::new(tag & 7)?).ok()?,
+        }
+    }
+    let id = uri.strip_prefix("spotify:artist:").filter(|_| !removed);
+    Some(id.map(|id| (at, id.to_string())))
 }
 
 fn track_ids<'a>(uris: impl Iterator<Item = &'a SpotifyUri>) -> Vec<String> {
@@ -992,6 +1191,15 @@ fn convert_track(id: String, track: &metadata::Track) -> Track {
         cover_small: image_url(&track.album.covers, ImageSize::SMALL),
         cover: image_url(&track.album.covers, ImageSize::DEFAULT),
         cover_large: image_url(&track.album.covers, ImageSize::LARGE),
+    }
+}
+
+/// Bei alten Alben kennt Spotify oft nur das Jahr und nennt den 1. Januar.
+fn release_date(date: time::Date) -> String {
+    if date.ordinal() == 1 {
+        date.year().to_string()
+    } else {
+        history::format_date(date)
     }
 }
 
@@ -1142,6 +1350,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reads_stream_counts() {
+        // Echte Antwort von Spotify
+        assert_eq!(stream_count(&[0x18, 0xde, 0xbf, 0x44]), Some(1_122_270));
+        // Unbekannte Felder davor stören nicht.
+        assert_eq!(stream_count(&[0x0a, 1, 7, 0x10, 9, 0x18, 5]), Some(5));
+        for nothing in [&[][..], &[0x18, 0], &[0x10, 9], &[0x18, 0xff], &[0x0a, 99]] {
+            assert_eq!(stream_count(nothing), None);
+        }
+        assert_eq!(with_commas(0), "0");
+        assert_eq!(with_commas(999), "999");
+        assert_eq!(with_commas(1_122_270), "1,122,270");
+    }
+
+    #[test]
     fn mixes_lists_evenly() {
         let list = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
         let lists = vec![list(&["a", "b", "c"]), list(&["d"]), list(&["b", "e"])];
@@ -1151,13 +1373,36 @@ mod tests {
 
     #[test]
     fn writes_likes_the_way_spotify_expects() {
-        let bytes = like_request("me", "x", true, 5);
+        let bytes = write_request("me", "collection", "x", true, 5);
         // Nutzer, Sammlung, dann der Eintrag mit Titel und Zeitpunkt
         let start = b"\x0a\x02me\x12\x0acollection\x1a\x05\x0a\x01x\x10\x05\x22\x10";
         assert!(bytes.starts_with(start));
         assert_eq!(bytes.len(), start.len() + 16);
-        let removed = like_request("me", "x", false, 5);
+        let removed = write_request("me", "collection", "x", false, 5);
         assert!(removed.windows(4).any(|part| part == b"\x10\x05\x18\x01"));
+    }
+
+    #[test]
+    fn reads_followed_artists() {
+        let item = |uri: &str, at: i32, removed: bool| {
+            encode(|out| {
+                out.write_string(1, uri)?;
+                out.write_int32(2, at)?;
+                out.write_bool(3, removed)
+            })
+        };
+        let page = encode(|out| {
+            out.write_bytes(1, &item("spotify:artist:a", 5, false))?;
+            out.write_bytes(1, &item("spotify:artist:b", 6, true))?;
+            out.write_bytes(1, &item("spotify:show:c", 7, false))?;
+            out.write_string(2, "weiter")?;
+            out.write_string(3, "egal")
+        });
+        let (items, next) = read_page(&page).unwrap();
+        assert_eq!(items, [(5, "a".to_string())]);
+        assert_eq!(next, "weiter");
+        assert_eq!(read_page(b"").unwrap(), (Vec::new(), String::new()));
+        assert!(read_page(b"<html>").is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::model::{Page, plural_titles};
+use crate::model::{Page, Route, plural, plural_titles};
 
 /// So lange kann es dauern, bis eine Änderung in Spotifys Liste auftaucht.
 const LAG: Duration = Duration::from_secs(120);
@@ -57,6 +57,23 @@ impl Liked {
     pub fn undo(&mut self, id: &str, on: bool) {
         self.set(id, !on);
         self.changes.remove(id);
+    }
+
+    /// Auf der Künstlerseite soll niemand stehen, dem man gerade nicht mehr folgt.
+    pub fn update_cards(&self, page: &mut Page) {
+        let mut count = 0;
+        for section in &mut page.after {
+            section.cards.retain(|card| match &card.route {
+                Route::Artist(id) => !matches!(self.changes.get(id), Some((false, _))),
+                _ => true,
+            });
+            count += section.cards.len();
+        }
+        page.subtitle = if count == 0 {
+            "Follow an artist on their page and you'll find them here.".into()
+        } else {
+            format!("You're following {}", plural(count, "artist"))
+        };
     }
 
     /// Bringt die Seite "Liked Songs" auf den neuesten Stand: Neues nach oben. Entferntes
