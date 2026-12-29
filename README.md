@@ -78,3 +78,10 @@ The complete list is in the settings.
 
 `vendor/eframe` is [eframe](https://github.com/emilk/egui) 0.32.3 (MIT or Apache-2.0) with a small
 fix for hidden windows. Comments in the code are in German.
+
+## License
+
+You can read, use, change and share Rustify for free, as long as it isn't for commercial purposes:
+[PolyForm Noncommercial 1.0.0](LICENSE.md). To use it commercially, ask first.
+
+The libraries Rustify uses, including `vendor/eframe`, keep their own licenses.

@@ -3,6 +3,7 @@ name = "rustify"
 version = "1.11.0"
 edition = "2024"
 description = "A lean music player, written in Rust"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [dependencies]
 # Künstler, Alben, Playlists und Titel nachschlagen (inoffizielle Bibliothek)
