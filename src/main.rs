@@ -11,6 +11,7 @@ mod catalog;
 mod charts;
 mod cleanup;
 mod covers;
+mod curve;
 mod desktop;
 mod details;
 mod dialogs;

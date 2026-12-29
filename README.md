@@ -19,7 +19,7 @@ while it sits idle.
   finish and what you skip, tells you why it picked a song, and all of that is worked out on your PC
 - **Autopilot** (off by default): the music gets quieter when someone talks on Discord, pauses for videos, and every game can have its own playlist and volume. Rustify only checks which apps are open and how loud they are. It never listens in or records.
 - **Shortcuts that work in games** and a small card in the corner with the current song (both off by default)
-- **Equalizer** with ten bands and presets (off by default), only for the music in Rustify
+- **Equalizer** with a curve you can drag, ten bands and presets (off by default), only for the music in Rustify
 - **Follow artists** and find them all on one page
 - **Real stream counts** on artist and album pages, and song details with a right-click on any cover
 - **Updates itself**: looks for new versions every hour, checks the download and installs it at the next start

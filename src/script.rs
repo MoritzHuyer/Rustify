@@ -108,6 +108,25 @@ impl Script {
                 input.events.push(self.button(button, true));
                 self.release = Some(button);
             }
+            // Ziehen: `down x y`, dann `move x y`, dann `up`
+            ("down", [x, y]) => {
+                self.point(input, *x, *y);
+                self.steps.push_front("hold".into());
+                self.wait(60);
+            }
+            // Zwei Klicks, so schnell wie von Hand
+            ("double", [x, y]) => {
+                self.point(input, *x, *y);
+                for step in ["up", "hold", "up", "hold"] {
+                    self.steps.push_front(step.into());
+                }
+                self.wait(60);
+            }
+            ("hold" | "up", _) => {
+                let button = self.button(PointerButton::Primary, name == "hold");
+                input.events.push(button);
+                self.wait(60);
+            }
             ("wheel", [lines]) => input.events.push(Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Line,
                 delta: egui::vec2(0.0, *lines),

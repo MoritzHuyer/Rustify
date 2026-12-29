@@ -1,13 +1,13 @@
 //! Die Einstellungsseite.
 
-use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Align, Color32, Layout, Sense, Ui, Vec2, pos2, vec2};
 
 use std::time::{Duration, Instant};
 
 use crate::{
     App,
     autopilot::{self, Reaction, Scene},
-    brand, desktop,
+    brand, curve, desktop,
     dialogs::Dialog,
     discord, equalizer,
     hotkeys::{self, Corner, Note, Popup, Shortcut, Task},
@@ -407,7 +407,7 @@ impl App {
         let frame = egui::Frame::popup(&ctx.style()).inner_margin(18.0);
         let window = egui::Modal::new("equalizer".into()).frame(frame);
         let modal = window.show(ctx, |ui| {
-            ui.set_width(560.0);
+            ui.set_width(600.0);
             ui.spacing_mut().button_padding = vec2(12.0, 6.0);
             let hint = if equalizer::has_failed() {
                 "This PC doesn't let Rustify change the sound right now."
@@ -418,39 +418,49 @@ impl App {
                 toggle(ui, &mut self.equalizer.on);
             });
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                for (index, hertz) in equalizer::BANDS.into_iter().enumerate() {
-                    let on = self.equalizer.on;
-                    let old = self.equalizer.bands[index];
-                    if let Some(value) = band(ui, index, hertz, old, on) {
-                        self.equalizer.bands[index] = value;
-                        // Wer an einem Regler zieht, will ihn auch hören.
-                        self.equalizer.on = true;
-                    }
+            let card = egui::Frame::new()
+                .fill(Color32::from_gray(22))
+                .corner_radius(8.0)
+                .inner_margin(14.0);
+            card.show(ui, |ui| {
+                // So hoch wie die Knöpfe, damit alles auf einer Linie steht
+                ui.spacing_mut().interact_size.y = 26.0;
+                ui.horizontal(|ui| {
+                    ui.label(weak("Preset", 13.5));
+                    egui::ComboBox::from_id_salt("klang")
+                        .selected_text(self.equalizer.preset())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for (name, bands) in equalizer::PRESETS {
+                                let is_chosen = self.equalizer.bands == bands;
+                                if ui.selectable_label(is_chosen, name).clicked() {
+                                    self.equalizer.bands = bands;
+                                    self.equalizer.on = true;
+                                }
+                            }
+                        });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let flat = [0.0; equalizer::COUNT];
+                        let is_flat = self.equalizer.bands == flat;
+                        let button = egui::Button::new("Reset");
+                        if ui.add_enabled(!is_flat, button).clicked() {
+                            self.equalizer.bands = flat;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let (bands, on) = (&self.equalizer.bands, self.equalizer.on);
+                if let Some((index, value)) = curve::show(ui, bands, on) {
+                    self.equalizer.bands[index] = value;
+                    // Wer an einem Punkt zieht, will ihn auch hören.
+                    self.equalizer.on = true;
                 }
             });
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("klang")
-                    .selected_text(self.equalizer.preset())
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        for (name, bands) in equalizer::PRESETS {
-                            if ui
-                                .selectable_label(self.equalizer.bands == bands, name)
-                                .clicked()
-                            {
-                                self.equalizer.bands = bands;
-                                self.equalizer.on = true;
-                            }
-                        }
-                    });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        open = false;
-                    }
-                });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    open = false;
+                }
             });
         });
         self.equalizer_open = open && !modal.should_close();
@@ -799,70 +809,6 @@ fn wide_row(ui: &mut Ui, space: f32, title: &str, hint: &str, control: impl FnOn
         });
         ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
-}
-
-/// Ein senkrechter Klangregler. Liefert den neuen Wert, Doppelklick setzt ihn auf 0.
-fn band(ui: &mut Ui, index: usize, hertz: f32, value: f32, on: bool) -> Option<f32> {
-    const RANGE: f32 = equalizer::RANGE;
-    let (rect, _) = ui.allocate_exact_size(vec2(56.0, 214.0), Sense::hover());
-    let line = Rect::from_center_size(rect.center(), vec2(4.0, 160.0));
-    let area = line.expand2(vec2(22.0, 10.0));
-    let response = ui.interact(
-        area,
-        ui.id().with(("regler", index)),
-        Sense::click_and_drag(),
-    );
-    let place = |value: f32| egui::remap(value, -RANGE..=RANGE, line.bottom()..=line.top());
-
-    let active = response.hovered() || response.dragged();
-    let color = if on {
-        accent()
-    } else {
-        Color32::from_gray(110)
-    };
-    let painter = ui.painter();
-    painter.rect_filled(line, 2.0, Color32::from_gray(75));
-    let zero = Rect::from_center_size(line.center(), vec2(14.0, 1.0));
-    painter.rect_filled(zero, 0.0, Color32::from_gray(110));
-    let filled = Rect::from_two_pos(
-        pos2(line.left(), place(0.0)),
-        pos2(line.right(), place(value)),
-    );
-    painter.rect_filled(filled, 2.0, color);
-    let knob = pos2(line.center().x, place(value));
-    painter.circle_filled(knob, if active { 8.0 } else { 7.0 }, Color32::WHITE);
-    let write = |y: f32, text: String, color: Color32| {
-        let font = egui::FontId::proportional(12.0);
-        let at = pos2(line.center().x, y);
-        painter.text(at, egui::Align2::CENTER_CENTER, text, font, color);
-    };
-    let number = if value == 0.0 {
-        "0".into()
-    } else {
-        format!("{value:+.0}")
-    };
-    write(
-        rect.top() + 8.0,
-        number,
-        if on { TEXT } else { Color32::from_gray(150) },
-    );
-    let name = if hertz < 1000.0 {
-        format!("{hertz:.0}")
-    } else {
-        format!("{:.0}k", hertz / 1000.0)
-    };
-    write(rect.bottom() - 8.0, name, Color32::from_gray(150));
-
-    if response.double_clicked() {
-        return Some(0.0).filter(|new| *new != value);
-    }
-    let wheel = ui::scrolled(ui, area).map(|step| value + (step * 20.0).round());
-    let dragged = (response.dragged() || response.clicked())
-        .then(|| response.interact_pointer_pos())
-        .flatten()
-        .map(|at| egui::remap(at.y, line.bottom()..=line.top(), -RANGE..=RANGE).round());
-    let new = dragged.or(wheel)?.clamp(-RANGE, RANGE);
-    (new != value).then_some(new)
 }
 
 fn toggle(ui: &mut Ui, on: &mut bool) {
