@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "rustify"
-version = "1.13.0"
+version = "1.15.1"
 dependencies = [
  "dirs",
  "eframe",

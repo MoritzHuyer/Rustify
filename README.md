@@ -27,12 +27,15 @@ while it sits idle.
 - **Song panel** with cover, synced lyrics, queue and similar artists
 - **Full screen** with a large cover and lyrics, and a **mini player** that stays on top
 - **Like songs** with the heart button, straight into your Liked Songs on Spotify
+- **Discord status** (off by default): friends see your current song in your profile, no setup needed
+- **Smart playlists** that fill themselves, like “Liked Songs I haven't played for 3 months”
+- **Clean up** any playlist: finds duplicates and songs you keep skipping, you decide what goes
 - **Local playlists**, sorting and searching inside playlists, blocking songs and artists
 - **Endless music**, sleep timer and picking up where you left off
 - **Local files**: drop your own music (MP3, M4A, FLAC, WAV, OGG, AIFF) into the window and mix it with songs from
   Spotify in playlists and the queue. Folders are watched for new songs, and `.lrc` lyrics next to a file show up too.
   Rustify never changes or deletes your files.
-- **Listening recap** with your top songs, artists and albums, how they moved, when you listen, streaks and what you
+- **Listening recap**, also as an image to share, with your top songs, artists and albums, how they moved, when you listen, streaks and what you
   played last. It is stored only on your PC, and you can import your older history from Spotify
 - Media keys, tray icon and an offline view
 
@@ -74,7 +77,9 @@ The complete list is in the settings.
 | Window, title bar, icons and logo | `src/main.rs`, `src/titlebar.rs`, `src/icons.rs`, `src/brand.rs`, `src/meter.rs` |
 | Pages, song panel, player bar | `src/ui.rs`, `src/song.rs`, `src/panel.rs` |
 | Looking up music (via [librespot](https://github.com/librespot-org/librespot)) | `src/catalog.rs` |
-| Recap and listening history | `src/history.rs`, `src/import.rs`, `src/charts.rs` |
+| Recap and listening history | `src/history.rs`, `src/import.rs`, `src/charts.rs`, `src/poster.rs` |
+| Smart playlists and cleaning up | `src/smart.rs`, `src/cleanup.rs` |
+| Discord status | `src/discord.rs` |
 | Playback | `src/playback.rs`, `src/soloist.rs`, `src/worker.rs` |
 | Your own music files | `src/local.rs`, `src/local_player.rs` |
 

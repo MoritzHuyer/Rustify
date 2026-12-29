@@ -9,7 +9,7 @@ use crate::{
     autopilot::{self, Reaction, Scene},
     brand, desktop,
     dialogs::Dialog,
-    equalizer,
+    discord, equalizer,
     hotkeys::{self, Corner, Note, Popup, Shortcut, Task},
     install, local,
     model::{Mix, Route, plural, plural_titles},
@@ -51,6 +51,10 @@ impl App {
                     self.apply_prefs(ui.ctx());
                     if self.prefs.updates && !before.updates {
                         self.send(Command::CheckUpdate(false));
+                    }
+                    if self.prefs.discord != before.discord {
+                        discord::configure(self.prefs.discord);
+                        discord::tell(&self.player);
                     }
                     if self.prefs.loudness != before.loudness {
                         self.send(Command::Sound(Request::Restart));
@@ -172,6 +176,10 @@ impl App {
             let hint = "Plays similar songs when a playlist or album ends";
             row(ui, "Endless music", hint, |ui| {
                 toggle(ui, &mut self.prefs.endless)
+            });
+            let hint = "Friends see your current song in your Discord profile";
+            row(ui, "Show on Discord", hint, |ui| {
+                toggle(ui, &mut self.prefs.discord)
             });
             let blocked = &self.library.blocked;
             let count = format!(
@@ -475,6 +483,8 @@ impl App {
             (Route::Local, "Local files".to_string()),
             (Route::Mix(Mix::Discover), "Discover".to_string()),
         ];
+        let smart = self.library.smart.iter();
+        choices.extend(smart.map(|list| (Route::Smart(list.id.clone()), list.name.clone())));
         let own = self.library.lists.iter();
         choices.extend(own.map(|list| (Route::Own(list.id.clone()), list.name.clone())));
         let playlists = self.playlists.iter().flatten();

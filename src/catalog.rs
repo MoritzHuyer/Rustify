@@ -25,15 +25,17 @@ use reqwest::{
 };
 
 use crate::{
+    cleanup,
     discover::Discovery,
     history,
-    library::Blocked,
+    library::{Blocked, Library},
     local,
     model::{
         ArtistInfo, Card, Fact, Lyrics, Mix, Named, Page, Period, Recap, Route, Section,
         SongDetails, Track, plural, plural_titles,
     },
-    taste::song_name,
+    smart,
+    taste::{self, song_name},
 };
 
 const BATCH: usize = 100;
@@ -82,6 +84,8 @@ impl Catalog {
             Route::Stats(period) => self.stats(period).await,
             Route::Mix(Mix::Discover) => self.discover(false).await,
             Route::Mix(mix) => self.mix(mix).await,
+            Route::Smart(id) => self.smart(route, &id).await,
+            Route::Cleanup(of) => self.cleanup(route, *of).await,
             Route::Own(_) | Route::Local | Route::Blocked | Route::Settings => {
                 Err("This page only exists in the window.".into())
             }
@@ -497,6 +501,76 @@ impl Catalog {
         }];
         page.tracks_title = "Songs".into();
         page.tracks = Arc::new(blocked.tracks.clone());
+        Ok(page)
+    }
+
+    /// Eine schlaue Liste, frisch nach ihrer Regel gefüllt
+    async fn smart(&self, route: Route, id: &str) -> Result<Page, String> {
+        let library = Library::load();
+        let list = library.smart(id);
+        let list = list.ok_or("This playlist doesn't exist anymore.")?;
+        let liked = match list.rule.source {
+            smart::Source::Liked => self.liked_ids().await?,
+            smart::Source::Heard => Vec::new(),
+        };
+        let plays = history::load();
+        let mut ids = list.rule.choose(&liked, &plays, history::now());
+        // Eigene Dateien, die es inzwischen nicht mehr gibt
+        ids.retain(|id| !local::is_local(id) || local::track(id).is_some());
+
+        let mut page = Page::new(route, "Smart playlist", list.name.clone());
+        page.subtitle = if ids.is_empty() {
+            format!("{} · no songs fit right now", list.rule.describe())
+        } else {
+            format!("{} · {}", list.rule.describe(), plural_titles(ids.len()))
+        };
+        let heard = history::by_track(&plays);
+        let note = |id: &String| match heard.get(&**id) {
+            Some((count, last)) => {
+                let last = history::format_day(*last);
+                format!("{} · {last}", plural(*count, "play"))
+            }
+            None => "Never".into(),
+        };
+        page.notes = ids.iter().map(|id| (id.clone(), note(id))).collect();
+        page.tracks = Arc::new(ids);
+        Ok(page)
+    }
+
+    /// Was sich in einer Playlist aufräumen lässt
+    async fn cleanup(&self, route: Route, of: Route) -> Result<Page, String> {
+        let (name, ids) = match &of {
+            Route::Liked => ("Liked Songs".to_string(), self.liked_ids().await?),
+            Route::Own(id) => {
+                let library = Library::load();
+                let list = library.list(id);
+                let list = list.ok_or("This playlist doesn't exist anymore.")?;
+                (list.name.clone(), list.tracks.clone())
+            }
+            Route::Playlist(id) => {
+                let page = self.playlist(of.clone(), id).await?;
+                (page.title, page.tracks.to_vec())
+            }
+            _ => return Err("This page can't be cleaned up.".into()),
+        };
+        let tracks = self.tracks(&ids).await?;
+        let tracks: HashMap<&str, &Arc<Track>> = tracks.iter().map(|t| (&*t.id, t)).collect();
+        let found = cleanup::find(&ids, &tracks, &history::load(), &taste::load());
+
+        let mut page = Page::new(route, "", format!("Clean up “{name}”"));
+        let checked = with_commas(ids.len() as u64);
+        page.subtitle = if found.is_empty() {
+            format!("Checked {checked} songs. Nothing to clean up here.")
+        } else {
+            format!("Checked {checked} songs and found {}.", found.len())
+        };
+        // Der Name der Playlist, für die Rückfrage und die Kopie
+        page.artists = vec![Named {
+            id: String::new(),
+            name,
+        }];
+        page.tracks = Arc::new(ids);
+        page.cleanup = Some(found);
         Ok(page)
     }
 

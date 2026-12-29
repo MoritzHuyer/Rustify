@@ -42,7 +42,7 @@ use windows::{
     core::{BOOL, Interface},
 };
 
-use crate::{equalizer, local_player, model::Route, settings, worker::Command};
+use crate::{equalizer, model::Route, settings, worker::Command};
 
 /// So oft werden die Lautstärken angeschaut, solange Musik läuft.
 const STEP: Duration = Duration::from_millis(50);
@@ -54,6 +54,12 @@ const LOUD: f32 = 0.015;
 /// Manche Programme geben die Musik selbst ganz leise wieder mit aus, Discord zum Beispiel
 /// 0,7 % davon. Erst was deutlich lauter ist, kommt wirklich von dort.
 const ECHO: f32 = 0.03;
+/// Discord nimmt im Gespräch oft den ganzen Ton des PCs auf (für seine Echo-Unterdrückung).
+/// Windows zeigt das bei Discord mit an: Der Pegel ist dann genau so hoch wie der vom Rest,
+/// auch wenn niemand redet. So viel darf er abweichen und gilt trotzdem als Spiegelung.
+const MIRROR: f32 = 0.03;
+/// Ab hier begrenzt Windows die Lautstärke, dann stimmen die Pegel nicht mehr genau überein.
+const LIMIT: f32 = 0.9;
 
 /// Sprechen: Die Musik wird leiser.
 const VOICE: [&str; 8] = [
@@ -66,6 +72,8 @@ const VOICE: [&str; 8] = [
     "ts3client_win64.exe",
     "skype.exe",
 ];
+/// Nehmen ebenfalls den ganzen Ton auf und sind nie selbst zu hören
+const RECORDERS: [&str; 2] = ["obs64.exe", "obs32.exe"];
 /// Videos: Die Musik macht Pause.
 const VIDEO: [&str; 9] = [
     "chrome.exe",
@@ -286,9 +294,18 @@ pub fn shut_down() {
 
 // ---------- Entscheiden (ohne Windows, darum gut zu testen) ----------
 
-/// Ob ein Programm wirklich selbst zu hören ist. `music`: wie laut die Musik gerade ist
-fn is_audible(peak: f32, music: f32) -> bool {
-    peak > LOUD.max(music * ECHO)
+/// Ob ein Programm wirklich selbst zu hören ist. `others`: was sonst gerade auf demselben
+/// Gerät läuft, so laut wie es dort ankommt
+fn is_audible(peak: f32, others: &[f32]) -> bool {
+    let loudest = others.iter().copied().fold(0.0, f32::max);
+    if peak <= LOUD.max(loudest * ECHO) {
+        return false;
+    }
+    // Mehrere Töne zusammen sind höchstens so laut wie ihre Summe.
+    let sum: f32 = others.iter().sum();
+    let mirrored = (loudest * (1.0 - MIRROR)..=sum * (1.0 + MIRROR)).contains(&peak);
+    let limited = sum >= LIMIT && peak >= LIMIT * 0.9;
+    !(mirrored || limited)
 }
 
 /// Macht aus einem flackernden Pegel ein ruhiges "da redet jemand".
@@ -340,7 +357,8 @@ struct Now {
 }
 
 impl Pilot {
-    const VOICE_HOLD: Duration = Duration::from_millis(1500);
+    /// Lang genug, damit die Musik im Gespräch nicht dauernd auf und ab geht
+    const VOICE_HOLD: Duration = Duration::from_millis(2500);
     /// In Videos gibt es längere stille Stellen.
     const VIDEO_HOLD: Duration = Duration::from_millis(3000);
     /// So lange braucht Soloist höchstens, bis die Pause ankommt.
@@ -376,7 +394,7 @@ fn fade(gain: f32, target: f32, step: Duration) -> f32 {
     if gain > target {
         (gain - step / 0.3).max(target)
     } else {
-        (gain + step / 0.9).min(target)
+        (gain + step / 1.5).min(target)
     }
 }
 
@@ -505,7 +523,15 @@ fn run(commands: UnboundedSender<Command>) {
             }
         }
         let busy = playing || pilot.paused_at.is_some();
-        let loud = if busy { mixer.loud() } else { Vec::new() };
+        let mut loud = if busy { mixer.loud() } else { Vec::new() };
+        // Ein Ton, der gerade erst dazukam, ist noch nicht bekannt und sähe in der Spiegelung
+        // wie eine Stimme aus. Darum erst noch einmal umsehen.
+        let is_new = !loud.is_empty() && !pilot.lower.open && !pilot.pause.open;
+        if is_new && looked.is_some_and(|at| at.elapsed() >= STEP * 4) {
+            looked = Some(now);
+            mixer.look_around();
+            loud = mixer.loud();
+        }
         let find = |wanted: Reaction| {
             let by = loud.iter().find(|name| config.reaction(name) == wanted);
             by.cloned()
@@ -558,6 +584,10 @@ fn report(
 struct Sound {
     program: String,
     is_player: bool,
+    /// Rustify selbst und die Töne von Windows zählen nur zum Rest.
+    is_known: bool,
+    /// Das wievielte Gerät
+    device: u32,
     meter: IAudioMeterInformation,
     volume: ISimpleAudioVolume,
 }
@@ -636,22 +666,42 @@ impl Mixer {
 
     /// Programme, die gerade zu hören sind
     fn loud(&self) -> Vec<String> {
-        let peak = |sound: &Sound| unsafe { sound.meter.GetPeakValue() }.unwrap_or(0.0);
-        let (player, others): (Vec<_>, Vec<_>) =
-            self.sounds.iter().partition(|sound| sound.is_player);
-        // Windows misst, bevor der Mixer die Musik leiser macht.
-        let music = player.into_iter().map(peak).fold(0.0, f32::max);
-        let music = music * self.gain * self.normal.unwrap_or(1.0);
-        let music = music.max(local_player::level());
-        others
-            .into_iter()
-            .filter(|sound| is_audible(peak(sound), music))
-            .map(|sound| sound.program.clone())
+        // Windows misst, bevor der Mixer etwas leiser macht.
+        let peaks: Vec<(f32, f32)> = self
+            .sounds
+            .iter()
+            .map(|sound| unsafe {
+                let peak = sound.meter.GetPeakValue().unwrap_or(0.0);
+                let muted = sound.volume.GetMute().is_ok_and(|muted| muted.as_bool());
+                let level = sound.volume.GetMasterVolume().unwrap_or(1.0);
+                (peak, if muted { 0.0 } else { peak * level })
+            })
+            .collect();
+        let candidates = self.sounds.iter().zip(&peaks);
+        candidates
+            .filter(|(sound, _)| sound.is_known && !sound.is_player)
+            .filter(|(sound, (peak, _))| {
+                let others: Vec<f32> = self
+                    .sounds
+                    .iter()
+                    .zip(&peaks)
+                    .filter(|(other, _)| {
+                        // Wer selbst alles spiegelt, darf die anderen nicht verdecken.
+                        let name = &other.program.as_str();
+                        let mirrors = VOICE.contains(name) || RECORDERS.contains(name);
+                        other.device == sound.device && other.program != sound.program && !mirrors
+                    })
+                    .map(|(_, (_, heard))| *heard)
+                    .collect();
+                is_audible(*peak, &others)
+            })
+            .map(|(sound, _)| sound.program.clone())
             .collect()
     }
 
     fn programs(&self) -> BTreeSet<String> {
-        let sounds = self.sounds.iter().filter(|sound| !sound.is_player);
+        let sounds = self.sounds.iter();
+        let sounds = sounds.filter(|sound| sound.is_known && !sound.is_player);
         let known =
             |name: &&String| VOICE.contains(&name.as_str()) || VIDEO.contains(&name.as_str());
         sounds
@@ -743,18 +793,21 @@ unsafe fn sounds(
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         // Discord läuft oft über ein anderes Gerät als die Musik, z. B. ein Headset.
         let devices = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        for index in 0..devices.GetCount()? {
-            let manager: IAudioSessionManager2 = devices.Item(index)?.Activate(CLSCTX_ALL, None)?;
+        for device in 0..devices.GetCount()? {
+            let manager: IAudioSessionManager2 =
+                devices.Item(device)?.Activate(CLSCTX_ALL, None)?;
             let sessions = manager.GetSessionEnumerator()?;
             for index in 0..sessions.GetCount()? {
                 let session: IAudioSessionControl2 = sessions.GetSession(index)?.cast()?;
                 let id = session.GetProcessId().unwrap_or(0);
-                let Some(program) = running.get(&id).filter(|_| id != 0 && id != own) else {
+                let Some(program) = running.get(&id) else {
                     continue;
                 };
                 found.push(Sound {
                     program: program.clone(),
                     is_player: belongs_to(id, player, parents),
+                    is_known: id != 0 && id != own,
+                    device,
                     meter: session.cast()?,
                     volume: session.cast()?,
                 });
@@ -869,13 +922,31 @@ mod tests {
     fn ignores_the_echo_of_the_music() {
         // In einem echten Gespräch gemessen: Pegel von Discord und der Musik
         for (discord, music) in [(0.0062, 0.88), (0.0063, 0.891), (0.0058, 0.823)] {
-            assert!(!is_audible(discord, music));
+            assert!(!is_audible(discord, &[music]));
         }
         // Kurz nach dem Leiserwerden hinkt das Echo der Musik hinterher.
-        assert!(!is_audible(0.0062, 0.875 * 0.3));
+        assert!(!is_audible(0.0062, &[0.875 * 0.3]));
         for (discord, music) in [(0.1705, 0.178), (0.5740, 0.202), (0.0708, 0.232)] {
-            assert!(is_audible(discord, music));
+            assert!(is_audible(discord, &[music]));
         }
+    }
+
+    #[test]
+    fn ignores_the_mirrored_sound_of_the_pc() {
+        // Auch gemessen: Discord zeigt den Pegel eines anderen Programms an.
+        for (discord, other) in [(0.0275, 0.0275), (0.1097, 0.1097), (0.62, 0.62)] {
+            assert!(!is_audible(discord, &[0.0, other]));
+        }
+        // Zwei Programme zusammen liegen zwischen dem lauteren und der Summe.
+        assert!(!is_audible(0.38, &[0.3, 0.2]));
+        // Redet jemand dazu, passt es nicht mehr, egal ob lauter oder leiser als die Musik.
+        for discord in [0.27, 0.34, 0.8651] {
+            assert!(is_audible(discord, &[0.3]), "{discord}");
+        }
+        // Ohne anderen Ton zählt jede Stimme, fast Stille aber nicht.
+        assert!(is_audible(0.05, &[]) && !is_audible(0.01, &[]));
+        // Ganz laute Musik wird von Windows begrenzt.
+        assert!(!is_audible(0.93, &[0.99]));
     }
 
     #[test]
@@ -884,7 +955,7 @@ mod tests {
         assert!(!room.wait(200, true, false), "kurzer Ton zählt nicht");
         assert!(!room.wait(500, false, false));
         assert!(room.wait(500, true, false));
-        assert!(room.wait(1000, false, false), "Sprechpause");
+        assert!(room.wait(2000, false, false), "Sprechpause");
         assert!(!room.wait(1000, false, false));
         assert!(room.playing);
     }
@@ -987,6 +1058,122 @@ mod tests {
             } = &sound;
             println!("{program}: Soloist {is_player}, Regler {level:.3}, Pegel {peak:.3}");
         }
+    }
+
+    /// Wie sehr zwei Pegel zusammenhängen, und wie laut der erste gemessen am zweiten ist
+    fn compare(a: &[f32], b: &[f32]) -> (f32, f32) {
+        let mean = |x: &[f32]| x.iter().sum::<f32>() / x.len() as f32;
+        let (mean_a, mean_b) = (mean(a), mean(b));
+        let sum = |f: &dyn Fn(f32, f32) -> f32| -> f32 {
+            let pairs = a.iter().zip(b);
+            pairs.map(|(a, b)| f(a - mean_a, b - mean_b)).sum()
+        };
+        let both = sum(&|a, b| a * b);
+        let spread = (sum(&|a, _| a * a) * sum(&|_, b| b * b)).sqrt();
+        (both / spread, mean_a / mean_b)
+    }
+
+    /// Schreibt die Pegel aller Programme eine Weile mit, nur als Zahlen:
+    /// `RUSTIFY_LISTEN=<Nummer von Soloist>`
+    #[test]
+    #[ignore = "schaut in den echten Lautstärkemixer"]
+    fn records_the_levels() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        set_player(0);
+        let (running, parents) = programs();
+        let sounds = unsafe { sounds(&running, &parents) }.unwrap();
+        let mut levels = vec![Vec::new(); sounds.len()];
+        for _ in 0..1500 {
+            for (sound, levels) in sounds.iter().zip(&mut levels) {
+                levels.push(unsafe { sound.meter.GetPeakValue() }.unwrap_or(0.0));
+            }
+            std::thread::sleep(TICK / 5);
+        }
+        if let Ok(path) = std::env::var("RUSTIFY_SHEET") {
+            let names: Vec<_> = sounds.iter().map(|sound| sound.program.clone()).collect();
+            let rows = (0..levels[0].len()).map(|row| {
+                let row: Vec<_> = levels.iter().map(|l| format!("{:.5}", l[row])).collect();
+                row.join(";")
+            });
+            let rows: Vec<String> = std::iter::once(names.join(";")).chain(rows).collect();
+            fs::write(path, rows.join("\n")).unwrap();
+        }
+        // Hängt ein Programm am Ton eines anderen? 1.0 heißt: Beide gehen immer gleich mit.
+        for (first, a) in sounds.iter().zip(&levels) {
+            for (second, b) in sounds.iter().zip(&levels) {
+                if first.program < second.program && a.iter().chain(b).any(|level| *level > 0.0) {
+                    let (alike, ratio) = compare(a, b);
+                    let (first, second) = (&first.program, &second.program);
+                    println!("{first} / {second}: gleich {alike:.3}, Verhältnis {ratio:.3}");
+                }
+            }
+        }
+        for (sound, levels) in sounds.iter().zip(&mut levels) {
+            levels.sort_by(f32::total_cmp);
+            let at = |share: f32| levels[((levels.len() - 1) as f32 * share) as usize];
+            let level = unsafe { sound.volume.GetMasterVolume() }.unwrap();
+            println!(
+                "{:<24} Soloist {:<5} Regler {level:.2}  Pegel 10%: {:.4}  50%: {:.4}  90%: {:.4}  max: {:.4}",
+                sound.program,
+                sound.is_player,
+                at(0.1),
+                at(0.5),
+                at(0.9),
+                at(1.0)
+            );
+        }
+    }
+
+    /// Der ganze Autopilot mit echtem Ton. `RUSTIFY_LISTEN` spielt die Musik, `powershell.exe`
+    /// die Stimme. Eine Zeile je Sekunde: wer die Musik leiser macht (D: Discord, P: Stimme).
+    #[test]
+    #[ignore = "regelt die Lautstärke eines Testprogramms"]
+    fn makes_room_for_real_sound() {
+        assert!(std::env::var_os("RUSTIFY_DATA_DIR").is_some());
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let config = Config {
+            on: true,
+            programs: [("powershell.exe".to_string(), Reaction::Lower)].into(),
+            ..Config::default()
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        set_player(0);
+        set_playing(true);
+        configure(config, &commands);
+        for _ in 0..18 {
+            let mut line = String::new();
+            let mut lowest = 1.0f32;
+            let (mut discord, mut music) = (0.0f32, 0.0f32);
+            let mut watcher = Mixer::default();
+            let (running, parents) = programs();
+            watcher.sounds = unsafe { sounds(&running, &parents) }.unwrap();
+            for _ in 0..20 {
+                std::thread::sleep(TICK);
+                line.push(match status().lowered_by.as_deref() {
+                    Some("discord.exe") => 'D',
+                    Some("powershell.exe") => 'P',
+                    Some(_) => '?',
+                    None => '.',
+                });
+                lowest = lowest.min(gain());
+                for sound in &watcher.sounds {
+                    let peak = unsafe { sound.meter.GetPeakValue() }.unwrap_or(0.0);
+                    if sound.program == "discord.exe" {
+                        discord = discord.max(peak);
+                    } else if sound.is_player {
+                        let level = unsafe { sound.volume.GetMasterVolume() }.unwrap_or(1.0);
+                        music = music.max(peak * level);
+                    }
+                }
+            }
+            println!("{line}  {lowest:.2}  Discord {discord:.4}  Musik {music:.4}");
+        }
+        shut_down();
+        assert!(!level_file().exists());
     }
 
     /// Wie viel Rechenzeit der Autopilot kostet, solange Musik läuft

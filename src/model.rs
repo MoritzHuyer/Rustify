@@ -4,6 +4,8 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cleanup::Finding;
+
 /// Welche Seite im Hauptbereich gezeigt wird.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Route {
@@ -19,6 +21,10 @@ pub enum Route {
     Mix(Mix),
     /// Eigene Liste, die es nur in Rustify gibt
     Own(String),
+    /// Liste, die sich nach einer Regel selbst füllt
+    Smart(String),
+    /// Doppeltes und ständig Übersprungenes in dieser Playlist
+    Cleanup(Box<Route>),
     /// Eigene Musikdateien von diesem PC
     Local,
     /// Gesperrte Titel und Künstler
@@ -39,6 +45,7 @@ impl Route {
                 | Route::News
                 | Route::Artists
                 | Route::Blocked
+                | Route::Cleanup(_)
                 | Route::Settings
         )
     }
@@ -270,6 +277,9 @@ pub struct Page {
     pub image: Option<String>,
     #[serde(default)]
     pub recap: Option<Recap>,
+    /// Vorschläge zum Aufräumen
+    #[serde(default)]
+    pub cleanup: Option<Vec<Finding>>,
     /// Abschnitte über der Titelliste
     pub before: Vec<Section>,
     pub tracks_title: String,
@@ -297,6 +307,7 @@ impl Page {
             subtitle: String::new(),
             image: None,
             recap: None,
+            cleanup: None,
             before: Vec::new(),
             tracks_title: String::new(),
             tracks: Arc::default(),

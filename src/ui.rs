@@ -15,6 +15,7 @@ use eframe::egui::{
 
 use crate::{
     brand, charts,
+    cleanup::{Finding, Kind},
     covers::Covers,
     filter::{Filter, Sort},
     fonts::is_invisible,
@@ -116,6 +117,8 @@ pub enum Action {
     },
     /// Erklärt, wie der alte Verlauf von Spotify in den Rückblick kommt
     ImportHistory,
+    /// Den Rückblick als Bild
+    ShareRecap,
     /// Eigene Datei im Explorer zeigen
     ShowFile(String),
     /// Eigene Datei aus Rustify nehmen (sie bleibt auf dem PC)
@@ -125,6 +128,13 @@ pub enum Action {
     SaveAsList(Arc<Vec<String>>),
     RenameList(String),
     DeleteList(String),
+    /// Schlaue Liste ändern, ohne Nummer eine neue anlegen
+    EditSmart(Option<String>),
+    /// Vorschlag zum Aufräumen an- oder abwählen (Platz in den Vorschlägen)
+    Tick(usize, bool),
+    TickAll(bool),
+    /// Alles Angewählte entfernen
+    CleanUp,
     AddToList(String, Vec<String>),
     RemoveFromList(String, String),
     /// Sperren oder wieder erlauben
@@ -248,20 +258,18 @@ impl View<'_> {
                 ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
             let center = pos2(rect.right() - 16.0, rect.center().y);
             let id = ui.id().with("neue-liste");
-            if icon_button(
-                ui,
-                id,
-                center,
-                Icon::Plus,
-                "New local playlist",
-                15.0,
-                false,
-                true,
-            )
-            .clicked()
-            {
-                self.actions.push(Action::NewList(Vec::new()));
-            }
+            let hint = "New playlist";
+            let plus = icon_button(ui, id, center, Icon::Plus, hint, 15.0, false, true);
+            egui::Popup::menu(&plus).show(|ui| {
+                ui.set_min_width(190.0);
+                if ui.button("New local playlist").clicked() {
+                    self.actions.push(Action::NewList(Vec::new()));
+                }
+                let smart = ui.button("New smart playlist");
+                if smart.on_hover_text("Fills itself by your rules").clicked() {
+                    self.actions.push(Action::EditSmart(None));
+                }
+            });
         });
         ui.add_space(4.0);
         if playlists.is_none() {
@@ -361,8 +369,19 @@ impl View<'_> {
             fixed(Route::Local, "Local files", "Music on this PC"),
         ]
         .into_iter()
+        .chain(self.smart_cards())
         .chain(own)
         .collect()
+    }
+
+    fn smart_cards(&self) -> impl Iterator<Item = Card> {
+        self.library.smart.iter().map(|list| Card {
+            route: Route::Smart(list.id.clone()),
+            title: list.name.clone(),
+            subtitle: "Smart playlist".into(),
+            image: None,
+            round: false,
+        })
     }
 
     pub fn own_card(&self, list: &OwnList) -> Card {
@@ -424,6 +443,9 @@ impl View<'_> {
                             if ui.button("Import from Spotify").clicked() {
                                 self.actions.push(Action::ImportHistory);
                             }
+                            if page.recap.is_some() && ui.button("Share as image").clicked() {
+                                self.actions.push(Action::ShareRecap);
+                            }
                         });
                     });
                 }
@@ -433,7 +455,9 @@ impl View<'_> {
                 for section in &page.before {
                     self.cards(ui, &section.title, &section.cards, section.max_rows);
                 }
-                if !page.tracks.is_empty() {
+                if let Some(found) = &page.cleanup {
+                    self.cleanup(ui, page, found);
+                } else if !page.tracks.is_empty() {
                     if page.tracks_title.is_empty() {
                         ui.add_space(16.0);
                     } else {
@@ -489,6 +513,7 @@ impl View<'_> {
         };
         let own = self.library.lists.iter().map(|list| self.own_card(list));
         let more: Vec<Card> = std::iter::once(liked)
+            .chain(self.smart_cards())
             .chain(playlists.iter().cloned())
             .chain(own)
             .collect();
@@ -526,7 +551,7 @@ impl View<'_> {
         let size = vec2(ui.available_width(), 148.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let color = match &card.route {
-            Route::Liked | Route::Local => accent_dark(),
+            Route::Liked | Route::Local | Route::Smart(_) => accent_dark(),
             Route::Mix(mix) => brand::mix_colors(*mix).0,
             _ => self
                 .covers
@@ -604,6 +629,7 @@ impl View<'_> {
         match &card.route {
             Route::Liked => heart_art(ui, rect),
             Route::Local => folder_art(ui, rect),
+            Route::Smart(_) => smart_art(ui, rect),
             Route::Mix(mix) => brand::mix_art(ui.painter(), rect, *mix),
             _ => self
                 .covers
@@ -614,7 +640,7 @@ impl View<'_> {
     fn page_color(&self, page: &Page) -> Color32 {
         let first = page.tracks.first().and_then(|id| self.tracks.get(id));
         let color = match &page.route {
-            Route::Liked | Route::Local => Some(accent_dark()),
+            Route::Liked | Route::Local | Route::Smart(_) => Some(accent_dark()),
             Route::Mix(mix) => Some(brand::mix_colors(*mix).0),
             _ => self
                 .covers
@@ -641,6 +667,8 @@ impl View<'_> {
             heart_art(ui, cover);
         } else if page.route == Route::Local {
             folder_art(ui, cover);
+        } else if matches!(page.route, Route::Smart(_)) {
+            smart_art(ui, cover);
         } else if let Route::Mix(mix) = page.route {
             brand::mix_art(ui.painter(), cover, mix);
         } else {
@@ -705,7 +733,19 @@ impl View<'_> {
                 let list = Some(id.clone());
                 let folders = false;
                 buttons.push(("Add files", Action::PickFiles { folders, list }));
+                if !page.tracks.is_empty() {
+                    buttons.push(clean_up(&page.route));
+                }
             }
+            Route::Smart(id) => {
+                buttons.push(("Edit", Action::EditSmart(Some(id.clone()))));
+                buttons.push(("Delete", Action::DeleteList(id.clone())));
+                if !page.tracks.is_empty() {
+                    let tracks = page.tracks.clone();
+                    buttons.push(("Save as local playlist", Action::SaveAsList(tracks)));
+                }
+            }
+            Route::Liked if !page.tracks.is_empty() => buttons.push(clean_up(&page.route)),
             Route::Local => {
                 for (label, folders) in [("Add files", false), ("Add folder", true)] {
                     let list = None;
@@ -720,6 +760,9 @@ impl View<'_> {
                     "Save as local playlist",
                     Action::SaveAsList(page.tracks.clone()),
                 ));
+                if matches!(page.route, Route::Playlist(_)) {
+                    buttons.push(clean_up(&page.route));
+                }
             }
             Route::Artist(id) => {
                 let blocked = self.library.blocked.has_artist(id);
@@ -739,10 +782,32 @@ impl View<'_> {
             _ => {}
         }
         let mut x = left;
-        for (label, action) in buttons {
-            let button = egui::Button::new(RichText::new(label).size(14.0));
-            let width = 30.0 + label.chars().count() as f32 * 8.0;
+        let end = ui.max_rect().right();
+        let width_of = |label: &str| 30.0 + label.chars().count() as f32 * 8.0;
+        let mut buttons = std::collections::VecDeque::from(buttons);
+        while let Some((label, _)) = buttons.front() {
+            let width = width_of(label);
             let rect = Rect::from_min_size(pos2(x, y - 19.0), vec2(width, 38.0));
+            // Was nicht mehr hinpasst, kommt in ein Menü.
+            let needed = if buttons.len() > 1 { 46.0 } else { 0.0 };
+            if rect.right() + needed > end {
+                let center = pos2(x + 19.0, y);
+                let id = ui.id().with("seite-mehr");
+                let more = icon_button(ui, id, center, Icon::More, "More", 18.0, false, true);
+                egui::Popup::menu(&more).show(|ui| {
+                    ui.set_min_width(170.0);
+                    for (label, action) in buttons {
+                        if ui.button(label).clicked() {
+                            self.actions.push(action);
+                        }
+                    }
+                });
+                return;
+            }
+            let Some((label, action)) = buttons.pop_front() else {
+                return;
+            };
+            let button = egui::Button::new(RichText::new(label).size(14.0));
             if ui.put(rect, button).clicked() {
                 self.actions.push(action);
             }
@@ -855,7 +920,158 @@ impl View<'_> {
                     self.actions.push(Action::DeleteList(id.clone()));
                 }
             }
+            Route::Smart(id) => {
+                ui.separator();
+                if ui.button("Edit").clicked() {
+                    self.actions.push(Action::EditSmart(Some(id.clone())));
+                }
+                if ui.button("Delete").clicked() {
+                    self.actions.push(Action::DeleteList(id.clone()));
+                }
+            }
             _ => {}
+        }
+        if matches!(
+            card.route,
+            Route::Liked | Route::Own(_) | Route::Playlist(_)
+        ) {
+            let (label, action) = clean_up(&card.route);
+            if ui.button(label).clicked() {
+                self.actions.push(action);
+            }
+        }
+    }
+
+    // ---------- Aufräumen ----------
+
+    /// Die Vorschläge des Aufräumers zum Ankreuzen
+    fn cleanup(&mut self, ui: &mut Ui, page: &Page, found: &[Finding]) {
+        let Route::Cleanup(of) = &page.route else {
+            return;
+        };
+        if found.is_empty() {
+            ui.add_space(8.0);
+            ui.label(weak(
+                "Rustify also notices which songs you keep skipping. Check back later.",
+                13.0,
+            ));
+            return;
+        }
+        let chosen = found.iter().filter(|finding| finding.chosen).count();
+        // An Playlists bei Spotify ändert Rustify nichts, dort gibt es eine saubere Kopie.
+        let is_copy = matches!(**of, Route::Playlist(_));
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = vec2(12.0, 7.0);
+            let label = if is_copy {
+                format!("Save a copy without {}", these(chosen))
+            } else {
+                format!("Remove {}", these(chosen))
+            };
+            let label = RichText::new(label).color(Color32::from_gray(20)).strong();
+            let button = egui::Button::new(label).fill(accent());
+            if ui.add_enabled(chosen > 0, button).clicked() {
+                self.actions.push(Action::CleanUp);
+            }
+            let all = chosen < found.len();
+            let label = if all { "Select all" } else { "Select none" };
+            if ui.button(label).clicked() {
+                self.actions.push(Action::TickAll(all));
+            }
+        });
+        if is_copy {
+            ui.add_space(4.0);
+            ui.label(weak(
+                "Your playlist on Spotify stays as it is. The copy is a local playlist.",
+                12.5,
+            ));
+        }
+        for (kind, title, hint) in [
+            (
+                Kind::Duplicate,
+                "Duplicates",
+                "The version you play most is kept.",
+            ),
+            (
+                Kind::Skipped,
+                "Songs you keep skipping",
+                "Still like one? Just leave it unticked.",
+            ),
+        ] {
+            let all = || found.iter().enumerate().filter(|(_, f)| f.kind == kind);
+            if all().next().is_none() {
+                continue;
+            }
+            heading(ui, &format!("{title} ({})", all().count()));
+            ui.label(weak(hint, 13.0));
+            ui.add_space(6.0);
+            for (place, finding) in all() {
+                self.finding(ui, page, place, finding);
+            }
+        }
+    }
+
+    fn finding(&mut self, ui: &mut Ui, page: &Page, place: usize, finding: &Finding) {
+        let size = vec2(ui.available_width(), ROW_HEIGHT);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        self.visible.push(finding.index);
+        row_background(ui, rect, &response, false);
+        let square = brand::square(pos2(rect.left() + 22.0, rect.center().y), 18.0);
+        let on = brand::fade(ui.ctx(), response.id.with("an"), finding.chosen);
+        let edge = (1.5, Color32::from_gray(120));
+        ui.painter()
+            .rect_stroke(square, 4.0, edge, egui::StrokeKind::Inside);
+        let full = accent().gamma_multiply(on);
+        ui.painter().rect_filled(square, 4.0, full);
+        let dark = Color32::from_gray(20).gamma_multiply(on);
+        Icon::Check.paint(ui.painter(), square.center(), 14.0, dark);
+
+        let left = rect.left() + 46.0;
+        if let Some(track) = self.tracks.get(&page.tracks[finding.index]).cloned() {
+            let cover = Rect::from_min_size(pos2(left, rect.top() + 7.0), Vec2::splat(40.0));
+            self.covers
+                .paint(ui, cover, track.cover_small.as_deref(), false);
+            let left = cover.right() + 12.0;
+            let end = rect.right() - 60.0;
+            let middle = left + (end - left) * 0.52;
+            let width = middle - left - 14.0;
+            draw_text(
+                ui,
+                pos2(left, rect.top() + 9.0),
+                width,
+                strong(&track.name, 14.5),
+            );
+            let artists: Vec<&str> = track.artists.iter().map(|a| a.name.as_str()).collect();
+            let artists = format!("{}  ·  {}", artists.join(", "), track.album.name);
+            draw_text(
+                ui,
+                pos2(left, rect.top() + 29.0),
+                width,
+                weak(artists, 12.5),
+            );
+            draw_text(
+                ui,
+                pos2(middle, rect.top() + 18.0),
+                end - middle,
+                weak(&finding.reason, 13.0),
+            );
+            ui.painter().text(
+                pos2(rect.right() - 14.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                format_time(track.duration_ms),
+                FontId::proportional(13.0),
+                WEAK,
+            );
+            response.context_menu(|ui| self.track_menu(ui, &track, &Route::Home));
+        }
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.actions.push(Action::Tick(place, !finding.chosen));
         }
     }
 
@@ -1459,6 +1675,13 @@ pub fn drop_hint(ctx: &egui::Context, text: &str) {
     painter.text(place, Align2::CENTER_CENTER, text, font, TEXT);
 }
 
+/// Titelbild der Listen, die sich selbst füllen
+fn smart_art(ui: &Ui, rect: Rect) {
+    ui.painter().rect_filled(rect, 4.0, accent_dark());
+    let size = rect.height() * 0.5;
+    Icon::Magic.paint(ui.painter(), rect.center(), size, accent());
+}
+
 /// Titelbild der eigenen Dateien
 fn folder_art(ui: &Ui, rect: Rect) {
     ui.painter().rect_filled(rect, 4.0, accent_dark());
@@ -1558,11 +1781,25 @@ fn play_button(
     response.on_hover_text(hint)
 }
 
+/// Knopf zum Aufräumer dieser Playlist
+fn clean_up(route: &Route) -> (&'static str, Action) {
+    let page = Route::Cleanup(Box::new(route.clone()));
+    ("Clean up", Action::Go(page))
+}
+
+fn these(count: usize) -> String {
+    if count == 0 {
+        "songs".into()
+    } else {
+        plural_titles(count)
+    }
+}
+
 /// Was zwischen Titel und Länge steht
 fn middle_column(page: &Page) -> Option<&'static str> {
     match page.route {
         Route::Mix(Mix::Discover) => Some("Because you like"),
-        Route::Stats(_) => Some("Played"),
+        Route::Stats(_) | Route::Smart(_) => Some("Played"),
         _ if !page.notes.is_empty() => Some("Streams"),
         Route::Album(_) => None,
         _ => Some("Album"),

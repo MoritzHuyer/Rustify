@@ -9,7 +9,16 @@ use crate::{
     liked::Liked,
     model::{Named, Track},
     settings,
+    smart::Rule,
 };
+
+/// Eine Liste, die sich nach einer Regel selbst füllt
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmartList {
+    pub id: String,
+    pub name: String,
+    pub rule: Rule,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnList {
@@ -63,6 +72,7 @@ impl Blocked {
 #[derive(Debug, Default, PartialEq)]
 pub struct Library {
     pub lists: Vec<OwnList>,
+    pub smart: Vec<SmartList>,
     pub blocked: Blocked,
     /// Wird nicht gespeichert, sondern bei jedem Start von Spotify geholt
     pub liked: Liked,
@@ -116,8 +126,14 @@ impl Library {
             .iter()
             .map(|artist| json!({ "nr": artist.id, "name": artist.name }))
             .collect();
+        let smart: Vec<Value> = self
+            .smart
+            .iter()
+            .map(|list| json!({ "nr": list.id, "name": list.name, "regel": list.rule }))
+            .collect();
         json!({
             "listen": lists,
+            "schlaue_listen": smart,
             "gesperrte_titel": self.blocked.tracks,
             "gesperrte_kuenstler": artists,
         })
@@ -146,6 +162,19 @@ impl Library {
                     })
                 })
                 .collect::<Option<_>>()?,
+            // Gibt es erst seit Version 1.15
+            smart: value["schlaue_listen"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|list| {
+                    Some(SmartList {
+                        id: text(&list["nr"])?,
+                        name: text(&list["name"])?,
+                        rule: serde_json::from_value(list["regel"].clone()).ok()?,
+                    })
+                })
+                .collect(),
             blocked: Blocked {
                 tracks: texts(&value["gesperrte_titel"])?,
                 artists: value["gesperrte_kuenstler"]
@@ -195,6 +224,26 @@ impl Library {
 
     pub fn delete(&mut self, id: &str) {
         self.lists.retain(|list| list.id != id);
+        self.smart.retain(|list| list.id != id);
+    }
+
+    pub fn smart(&self, id: &str) -> Option<&SmartList> {
+        self.smart.iter().find(|list| list.id == id)
+    }
+
+    /// Ändert eine schlaue Liste oder legt sie an (ohne `id`). Liefert ihre Nummer.
+    pub fn save_smart(&mut self, id: Option<String>, name: &str, rule: Rule) -> String {
+        let id = id.unwrap_or_else(|| format!("{:016x}", fastrand::u64(..)));
+        let new = SmartList {
+            id: id.clone(),
+            name: name.into(),
+            rule,
+        };
+        match self.smart.iter_mut().find(|list| list.id == id) {
+            Some(list) => *list = new,
+            None => self.smart.insert(0, new),
+        }
+        id
     }
 
     /// Liefert, wie viele Titel neu dazugekommen sind. Jeder Titel ist nur einmal drin.
@@ -243,12 +292,27 @@ mod tests {
             id: "k".into(),
             name: "Künstler".into(),
         });
+        let smart = library.save_smart(None, "Vergessen", Rule::default());
+        library.save_smart(None, "Weg", Rule::default());
+        let rule = Rule {
+            limit: 25,
+            ..Rule::default()
+        };
+        library.save_smart(Some(smart.clone()), "Vergessenes", rule);
+        library.delete(&library.smart[0].id.clone());
         library.save_to(&path).unwrap();
         library.save_to(&path).unwrap(); // auch über eine vorhandene Datei
 
         let loaded = Library::load_from(&path);
         assert_eq!(loaded, library);
         assert_eq!(loaded.list(&id).unwrap().tracks, ids(&["b", "c"]));
+        assert_eq!(loaded.smart.len(), 1);
+        assert_eq!(loaded.smart(&smart).unwrap().rule.limit, 25);
+
+        // Aus Version 1.14: noch ohne schlaue Listen
+        let old = r#"{"listen":[],"gesperrte_titel":["x"],"gesperrte_kuenstler":[]}"#;
+        fs::write(&path, old).unwrap();
+        assert_eq!(Library::load_from(&path).blocked.tracks, ["x"]);
 
         // Eine kaputte Datei wird beiseitegelegt, nicht überschrieben.
         fs::write(&path, "{ \"listen\": 5 }").unwrap();

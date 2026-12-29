@@ -163,6 +163,8 @@ pub struct Prefs {
     pub resume: bool,
     /// Am Ende einer Liste mit ähnlichen Titeln weitermachen
     pub endless: bool,
+    /// Freunde sehen auf Discord, was gerade läuft
+    pub discord: bool,
     pub history: bool,
     /// Von selbst nach neuen Versionen suchen und sie beim nächsten Start einspielen
     pub updates: bool,
@@ -185,6 +187,7 @@ impl Default for Prefs {
             loudness: "normal".into(),
             resume: true,
             endless: true,
+            discord: false,
             history: true,
             updates: true,
             background: false,
@@ -229,6 +232,7 @@ impl Prefs {
                 .map_or(normal.loudness, String::from),
             resume: yes("weiterhoeren", normal.resume),
             endless: yes("endlos", normal.endless),
+            discord: yes("discord", normal.discord),
             history: yes("verlauf", normal.history),
             updates: yes("updates", normal.updates),
             background: yes("hintergrund", normal.background),
@@ -251,6 +255,7 @@ impl Prefs {
             "angleichen": self.loudness,
             "weiterhoeren": self.resume,
             "endlos": self.endless,
+            "discord": self.discord,
             "verlauf": self.history,
             "updates": self.updates,
             "hintergrund": self.background,
@@ -298,6 +303,7 @@ mod tests {
             zoom: 1.25,
             loudness: "off".into(),
             resume: false,
+            discord: true,
             endless: false,
             history: false,
             updates: false,

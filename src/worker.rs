@@ -27,7 +27,7 @@ use tokio::sync::{
 use crate::{
     autopilot, cache,
     catalog::Catalog,
-    history, hotkeys, import,
+    discord, history, hotkeys, import,
     library::{self, Blocked},
     local,
     local_player::{self, Order, Report},
@@ -35,6 +35,7 @@ use crate::{
         ArtistInfo, Card, Lyrics, Mix, Named, Page, PlayerState, Route, Sleep, SongDetails, Track,
     },
     playback::{NO_TRACKS, Playback},
+    poster::{self, Poster},
     settings,
     soloist::{self, Item, Message, Request, Sound, Status, command_with},
     taste::{self, Reaction},
@@ -131,6 +132,8 @@ pub enum Command {
     RefreshFiles,
     /// Den alten Verlauf aus Dateien von Spotify übernehmen
     ImportHistory(Vec<PathBuf>),
+    /// Den Rückblick als Bild malen
+    Poster(Box<Page>),
     /// Der Verlauf hat sich geändert, das Mischen soll es wissen.
     HistoryChanged,
     /// Nach einer neuen Version suchen. `true`: auf Knopfdruck, dann werden auch Fehler gezeigt
@@ -172,6 +175,7 @@ pub enum Event {
     FilesChanged,
     FilesFailed(String),
     HistoryImported(Result<import::Imported, String>),
+    Poster(Result<egui::ColorImage, String>),
     /// Der Autopilot spielt jetzt die Musik für dieses Programm.
     Scene(String),
     Update(update::State),
@@ -220,6 +224,7 @@ impl Ui {
         if let Event::Player(player) = &event {
             let _ = self.media.send(player.clone());
             hotkeys::tell(hotkeys::Note::Player(player.clone()));
+            discord::tell(player);
         }
         let _ = self.tx.send(event);
         self.ctx.request_repaint();
@@ -255,6 +260,8 @@ const UPCOMING: usize = 100;
 const CHECK_AHEAD: usize = 30;
 /// Länger darf das Nachschlagen eines Titels die Bedienung nicht aufhalten.
 const LOOKUP_TIME: Duration = Duration::from_secs(3);
+/// So lange wartet das Bild vom Rückblick auf seine Cover.
+const POSTER_IMAGES: Duration = Duration::from_secs(8);
 /// So viele ähnliche Titel kommen auf einmal ans Ende der Liste.
 const EXTEND_BY: usize = 20;
 
@@ -555,6 +562,7 @@ impl Worker {
                     | Command::NeedArtist(_)
                     | Command::NeedDetails(_)
                     | Command::NewPicks
+                    | Command::Poster(_)
             );
         if needs_catalog && self.catalog.is_none() {
             self.waiting.push(command);
@@ -574,6 +582,7 @@ impl Worker {
             Command::AddFiles { paths, list } => return self.add_files(paths, list),
             Command::RefreshFiles => return self.refresh_files(),
             Command::ImportHistory(paths) => return self.import_history(paths),
+            Command::Poster(page) => return self.paint_poster(*page),
             Command::HistoryChanged => return self.remember_heard(),
             Command::CheckUpdate(by_hand) => return self.check_update(by_hand),
             Command::Dismiss(id) => self.dismiss(&id),
@@ -723,6 +732,37 @@ impl Worker {
             let result = import::import(&paths);
             let _ = commands.send(Command::HistoryChanged);
             ui.send(Event::HistoryImported(result));
+        });
+    }
+
+    fn paint_poster(&self, page: Page) {
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        let (ui, http) = (self.ui.clone(), self.http.clone());
+        tokio::spawn(async move {
+            let top = &page.tracks[..page.tracks.len().min(poster::SONGS)];
+            let tracks = match catalog.tracks(top).await {
+                Ok(tracks) => tracks,
+                Err(message) => return ui.send(Event::Poster(Err(message))),
+            };
+            let tracks = tracks.into_iter().map(|t| (t.id.clone(), t)).collect();
+            let Some(poster) = Poster::new(&page, &tracks) else {
+                return;
+            };
+            let load = |url: &String| {
+                let (http, url) = (http.clone(), url.clone());
+                async move {
+                    let loading = download_image(&http, &url, 320);
+                    // Ein Bild, das trödelt, fehlt dann eben.
+                    let image = tokio::time::timeout(POSTER_IMAGES, loading).await;
+                    Some((url, image.ok()??))
+                }
+            };
+            let images = futures_util::future::join_all(poster.images().map(load)).await;
+            let images = images.into_iter().flatten().collect();
+            let image = tokio::task::spawn_blocking(move || poster.paint(&images)).await;
+            ui.send(Event::Poster(image.map_err(|error| error.to_string())));
         });
     }
 

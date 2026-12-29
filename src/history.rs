@@ -131,7 +131,7 @@ pub fn parse(text: &str) -> Vec<Play> {
 }
 
 /// Wie oft und wann zuletzt ein Titel gehört wurde.
-pub fn by_track(plays: &[Play]) -> HashMap<&str, (usize, u64)> {
+pub fn by_track<'a>(plays: impl IntoIterator<Item = &'a Play>) -> HashMap<&'a str, (usize, u64)> {
     let mut tracks: HashMap<&str, (usize, u64)> = HashMap::new();
     for play in plays {
         let entry = tracks.entry(&play.id).or_default();
@@ -203,6 +203,11 @@ pub fn at_daytime(plays: &[Play], wanted: Daytime) -> Vec<Play> {
         .filter(|play| Daytime::at(local_time(play.at).hour()) == wanted)
         .cloned()
         .collect()
+}
+
+/// Der Tag eines Zeitpunkts, z. B. "27 Dec 2026"
+pub fn format_day(at: u64) -> String {
+    format_date(local_time(at).date())
 }
 
 /// "Today, 14:03", "Yesterday, 9:10" oder "24 Dec, 20:15"

@@ -9,10 +9,12 @@ mod brand;
 mod cache;
 mod catalog;
 mod charts;
+mod cleanup;
 mod covers;
 mod desktop;
 mod details;
 mod dialogs;
+mod discord;
 mod discover;
 mod equalizer;
 mod filter;
@@ -32,14 +34,17 @@ mod model;
 mod overlay;
 mod panel;
 mod playback;
+mod poster;
 mod preferences;
 mod queue;
+mod raster;
 mod recent;
 #[cfg(debug_assertions)]
 mod script;
 mod settings;
 mod setup;
 mod single;
+mod smart;
 mod soloist;
 mod song;
 mod taste;
@@ -118,8 +123,17 @@ fn main() -> Result<(), eframe::Error> {
         return Ok(());
     }
     std::thread::spawn(update::tidy);
+    // Beim Testen bleibt das Fenster außerhalb aller Bildschirme und stört niemanden.
+    let viewport = if settings::is_test() {
+        egui::ViewportBuilder::default()
+            .with_position([-20_000.0, 0.0])
+            .with_active(false)
+            .with_taskbar(false)
+    } else {
+        egui::ViewportBuilder::default()
+    };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("Rustify")
             .with_icon(icon())
             .with_inner_size(
@@ -179,6 +193,8 @@ struct App {
     home_since: Option<Instant>,
     dialog: Option<Dialog>,
     details: Option<Details>,
+    /// Der Rückblick als Bild
+    share: Option<poster::Share>,
     equalizer: equalizer::Settings,
     hotkeys: hotkeys::Config,
     /// Für diese Aufgabe wird gerade eine neue Tastenkombination gedrückt.
@@ -264,6 +280,7 @@ impl App {
         equalizer::configure(equalizer.clone());
         let hotkeys = hotkeys::Config::load();
         hotkeys::configure(hotkeys.clone(), &commands);
+        discord::configure(prefs.discord);
         let library = Library::load();
         let _ = commands.send(Command::Block(library.blocked.clone()));
         let route = if search.is_empty() {
@@ -324,6 +341,7 @@ impl App {
             home_since: None,
             dialog: None,
             details: None,
+            share: None,
             tracks: own_tracks().collect(),
             requested: HashSet::new(),
             fonts: Fonts::default(),
@@ -405,6 +423,13 @@ impl App {
                     if page.route == Route::Liked {
                         self.library.liked.loaded(page.tracks.iter());
                         self.library.liked.update(&mut page, true);
+                    }
+                    // Spotify nennt eben Entferntes noch eine Weile.
+                    if page.route == Route::Cleanup(Box::new(Route::Liked))
+                        && self.library.liked.is_known()
+                        && let Some(found) = &mut page.cleanup
+                    {
+                        found.retain(|finding| self.library.liked.has(&finding.id));
                     }
                     self.pages.insert(page.route.clone(), Ok(Rc::from(page)));
                 }
@@ -488,6 +513,14 @@ impl App {
                     self.show_message(message);
                 }
                 Event::HistoryImported(result) => self.history_imported(result),
+                Event::Poster(Ok(image)) => {
+                    self.notice = None;
+                    self.share = Some(poster::Share::new(ctx, image));
+                }
+                Event::Poster(Err(message)) => {
+                    self.notice = None;
+                    self.show_message(message);
+                }
                 Event::Sound(sound) => self.setup.update(sound),
                 Event::Update(state) => self.update_changed(state),
                 Event::Volume(volume) => {
@@ -589,9 +622,13 @@ impl App {
             self.autostart = desktop::autostart();
             return;
         }
-        // Der Rückblick ändert sich mit jedem gehörten Titel.
-        self.pages
-            .retain(|route, _| !matches!(route, Route::Stats(_) | Route::Blocked));
+        self.pages.retain(|route, _| !is_always_new(route));
+        if let Route::Smart(id) = &self.route
+            && self.library.smart(id).is_none()
+        {
+            self.route = Route::Home;
+            return self.load_route();
+        }
         if let Route::Own(id) = &self.route {
             let Some(list) = self.library.list(id) else {
                 self.route = Route::Home;
@@ -822,11 +859,18 @@ impl App {
         }
         self.prepare_lists(ctx);
         let library = &self.library;
-        let exists = |route: &Route| !matches!(route, Route::Own(id) if library.list(id).is_none());
+        let exists = |route: &Route| match route {
+            Route::Own(id) => library.list(id).is_some(),
+            Route::Smart(id) => library.smart(id).is_some(),
+            _ => true,
+        };
         self.back.retain(exists);
         self.forward.retain(exists);
         self.pages
             .retain(|route, _| !matches!(route, Route::Own(_)));
+        if !exists(&self.route) {
+            return self.load_route();
+        }
         if matches!(self.route, Route::Own(_)) {
             let Filter { text, sort, .. } = std::mem::take(&mut self.filter);
             self.load_route();
@@ -931,6 +975,16 @@ impl App {
                 self.library.delete(&id);
                 self.library_changed(ctx);
             }
+            Some(Dialog::Smart { id, name, rule }) => {
+                let id = self.library.save_smart(id, name.trim(), rule);
+                self.library_changed(ctx);
+                let route = Route::Smart(id);
+                self.pages.remove(&route);
+                self.go(route);
+            }
+            Some(Dialog::CleanUp { of, name, indexes }) => {
+                self.clean_up(ctx, &of, &name, &indexes);
+            }
             Some(Dialog::ImportHistory) => {
                 let commands = self.commands.clone();
                 desktop::pick(desktop::Pick::History, move |paths| {
@@ -945,6 +999,86 @@ impl App {
                 Err(error) => self.show_message(format!("That didn't work: {error}")),
             },
             None => {}
+        }
+    }
+
+    fn show_share(&mut self, ctx: &egui::Context) {
+        let Some(share) = &self.share else { return };
+        match share.show(ctx) {
+            poster::Choice::Open => {}
+            poster::Choice::Closed => self.share = None,
+            poster::Choice::Copy => {
+                ctx.copy_image(share.image().clone());
+                self.notify("Copied. Paste it wherever you like.".into());
+            }
+            poster::Choice::Save => match poster::save(share.image()) {
+                Ok(path) => {
+                    self.share = None;
+                    self.notify("Saved to your Pictures folder.".into());
+                    // Beim Testen soll kein Explorer aufgehen.
+                    if !settings::is_test() {
+                        desktop::show_in_folder(&path);
+                    }
+                }
+                Err(message) => self.show_message(message),
+            },
+        }
+    }
+
+    /// Entfernt, was im Aufräumer angekreuzt war.
+    fn clean_up(&mut self, ctx: &egui::Context, of: &Route, name: &str, indexes: &[usize]) {
+        let route = Route::Cleanup(Box::new(of.clone()));
+        let Some(Ok(page)) = self.pages.get_mut(&route) else {
+            return;
+        };
+        let page = Rc::make_mut(page);
+        let ids: Vec<String> = indexes.iter().map(|i| page.tracks[*i].clone()).collect();
+        if let Some(found) = &mut page.cleanup {
+            found.retain(|finding| !indexes.contains(&finding.index));
+        }
+        let count = plural_titles(ids.len());
+        page.subtitle = format!("Removed {count}.");
+        match of {
+            Route::Liked => {
+                // Erst aufheben, dann entfernen: So lässt sich alles zurückholen.
+                let kept = self.library.lists.iter();
+                let kept = kept.clone().find(|list| list.name == dialogs::REMOVED);
+                let kept = match kept.map(|list| list.id.clone()) {
+                    Some(id) => id,
+                    None => self.library.create(dialogs::REMOVED, Vec::new()),
+                };
+                self.library.add(&kept, ids.clone());
+                self.library_changed(ctx);
+                for id in ids {
+                    self.library.liked.set(&id, false);
+                    self.send(Command::Like(id, false));
+                }
+                self.update_liked_page(true);
+            }
+            Route::Own(list) => {
+                for id in &ids {
+                    self.library.remove(list, id);
+                }
+                self.library_changed(ctx);
+            }
+            _ => return,
+        }
+        self.notify(format!("Removed {count} from “{name}”."));
+    }
+
+    /// Eine Playlist von Spotify bleibt, wie sie ist. Dafür gibt es eine saubere Kopie.
+    fn clean_copy(&mut self, ctx: &egui::Context, name: &str, tracks: Vec<String>) {
+        let name = format!("{name} (clean)");
+        let id = self.library.create(&name, tracks);
+        self.library_changed(ctx);
+        self.notify(format!("Created “{name}”."));
+        self.go(Route::Own(id));
+    }
+
+    fn findings(&mut self) -> Option<&mut Vec<cleanup::Finding>> {
+        match self.pages.get_mut(&self.route) {
+            Some(Ok(page)) => Rc::make_mut(page).cleanup.as_mut(),
+            _ => None,
         }
     }
 
@@ -1587,6 +1721,13 @@ impl App {
                     let _ = commands.send(Command::AddFiles { paths, list });
                 });
             }
+            Action::ShareRecap => {
+                if let Some(Ok(page)) = self.pages.get(&self.route) {
+                    let page = Box::new((**page).clone());
+                    self.notify("Painting your recap …".into());
+                    self.send(Command::Poster(page));
+                }
+            }
             Action::ImportHistory => self.dialog = Some(Dialog::ImportHistory),
             Action::ShowFile(id) => match local::path(&id) {
                 Some(path) if path.exists() => desktop::show_in_folder(&path),
@@ -1651,11 +1792,47 @@ impl App {
                 }
             }
             Action::DeleteList(id) => {
-                if let Some(list) = self.library.list(&id) {
-                    self.dialog = Some(Dialog::Delete {
-                        id,
-                        name: list.name.clone(),
-                    });
+                let own = self.library.list(&id).map(|list| list.name.clone());
+                let smart = || self.library.smart(&id).map(|list| list.name.clone());
+                if let Some(name) = own.or_else(smart) {
+                    self.dialog = Some(Dialog::Delete { id, name });
+                }
+            }
+            Action::EditSmart(id) => {
+                let list = id.as_ref().and_then(|id| self.library.smart(id));
+                let (name, rule) = match list {
+                    Some(list) => (list.name.clone(), list.rule),
+                    None => (String::new(), smart::Rule::default()),
+                };
+                self.dialog = Some(Dialog::Smart { id, name, rule });
+            }
+            Action::Tick(place, on) => {
+                if let Some(finding) = self.findings().and_then(|found| found.get_mut(place)) {
+                    finding.chosen = on;
+                }
+            }
+            Action::TickAll(on) => {
+                let found = self.findings().into_iter().flatten();
+                found.for_each(|finding| finding.chosen = on);
+            }
+            Action::CleanUp => {
+                let (Route::Cleanup(of), Some(Ok(page))) =
+                    (&self.route, self.pages.get(&self.route))
+                else {
+                    return;
+                };
+                let (of, page) = ((**of).clone(), page.clone());
+                let found = page.cleanup.iter().flatten();
+                let indexes: Vec<usize> = found.filter(|f| f.chosen).map(|f| f.index).collect();
+                let name = page.artists.first().map_or("", |list| &list.name);
+                if matches!(of, Route::Playlist(_)) {
+                    let rest = page.tracks.iter().enumerate();
+                    let rest = rest.filter(|(index, _)| !indexes.contains(index));
+                    let rest = rest.map(|(_, id)| id.clone()).collect();
+                    self.clean_copy(ctx, name, rest);
+                } else {
+                    let name = name.to_string();
+                    self.dialog = Some(Dialog::CleanUp { of, name, indexes });
                 }
             }
             Action::AddToList(id, tracks) => self.add_to_list(ctx, &id, tracks),
@@ -1795,6 +1972,14 @@ impl App {
     }
 }
 
+/// Diese Seiten ändern sich mit jedem gehörten Titel und werden immer neu geladen.
+fn is_always_new(route: &Route) -> bool {
+    matches!(
+        route,
+        Route::Stats(_) | Route::Blocked | Route::Smart(_) | Route::Cleanup(_)
+    )
+}
+
 /// Alle eigenen Dateien, wie das Fenster sich Titel merkt
 fn own_tracks() -> impl Iterator<Item = (String, Arc<Track>)> {
     let tracks = local::all().into_iter();
@@ -1892,6 +2077,7 @@ impl eframe::App for App {
                 self.send(Command::Sound(request));
             }
             self.show_dialog(ctx);
+            self.show_share(ctx);
             if let Some(details) = &self.details
                 && !details.show(ctx, &mut self.covers, &mut actions)
             {

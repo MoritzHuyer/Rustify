@@ -87,6 +87,7 @@ pub fn set_volume(percent: u8) {
 }
 
 /// Wie laut gerade eigene Dateien zu hören sind (0 bis 1)
+#[cfg(test)]
 pub fn level() -> f32 {
     f32::from_bits(LEVEL.load(Ordering::Relaxed))
 }
