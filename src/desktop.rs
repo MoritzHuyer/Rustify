@@ -2,7 +2,8 @@
 
 use std::{
     cell::RefCell,
-    path::Path,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicIsize, Ordering},
@@ -20,15 +21,17 @@ use tray_icon::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM},
+        Foundation::{ERROR_CANCELLED, HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM},
         Storage::EnhancedStorage::PKEY_AppUserModel_ID,
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            IPersistFile, StructuredStorage::PROPVARIANT,
+            CoTaskMemFree, IPersistFile, StructuredStorage::PROPVARIANT,
         },
         UI::{
             Shell::{
-                DefSubclassProc, IShellLinkW, PropertiesSystem::IPropertyStore,
+                Common::COMDLG_FILTERSPEC, DefSubclassProc, FOS_ALLOWMULTISELECT,
+                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellLinkW,
+                PropertiesSystem::IPropertyStore, SIGDN_FILESYSPATH,
                 SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, ShellLink,
             },
             WindowsAndMessaging::{
@@ -37,11 +40,11 @@ use windows::{
             },
         },
     },
-    core::{HSTRING, Interface},
+    core::{HSTRING, Interface, PCWSTR},
 };
 use windows_registry::CURRENT_USER;
 
-use crate::{autopilot, install, settings::Prefs, titlebar, worker::Command};
+use crate::{autopilot, install, local, settings::Prefs, titlebar, worker::Command};
 
 /// Daran erkennt Windows das Programm, z. B. in der Medienanzeige.
 const APP_ID: &str = "Rustify.Player";
@@ -99,6 +102,73 @@ pub fn show_window(ctx: &egui::Context) {
         }
     }
     ctx.request_repaint();
+}
+
+// ---------- Dateien ----------
+
+/// Öffnet das Auswahlfenster von Windows, für Musikdateien oder für ganze Ordner. Es läuft
+/// für sich, damit Rustify nicht stehen bleibt. Beim Abbrechen passiert nichts.
+pub fn pick_music(folders: bool, done: impl FnOnce(Vec<PathBuf>) + Send + 'static) {
+    let owner = WINDOW.load(Ordering::Relaxed);
+    std::thread::spawn(move || {
+        match unsafe { ask_for_paths(folders, HWND(owner as *mut _)) } {
+            Ok(paths) if !paths.is_empty() => done(paths),
+            Ok(_) => {}
+            // Auch Abbrechen kommt als Fehler an.
+            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => {}
+            Err(error) => log::warn!("Auswahlfenster: {error}"),
+        }
+    });
+}
+
+unsafe fn ask_for_paths(folders: bool, owner: HWND) -> windows::core::Result<Vec<PathBuf>> {
+    let endings: Vec<String> = local::ENDINGS
+        .iter()
+        .map(|end| format!("*.{end}"))
+        .collect();
+    let (name, endings) = (HSTRING::from("Music"), HSTRING::from(endings.join(";")));
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let mut options = dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM;
+        if folders {
+            options |= FOS_PICKFOLDERS;
+        } else {
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name.as_ptr()),
+                pszSpec: PCWSTR(endings.as_ptr()),
+            }])?;
+        }
+        dialog.SetOptions(options)?;
+        dialog.SetTitle(&HSTRING::from(if folders {
+            "Add a music folder"
+        } else {
+            "Add music files"
+        }))?;
+        dialog.Show(Some(owner))?;
+        let results = dialog.GetResults()?;
+        let mut paths = Vec::new();
+        for index in 0..results.GetCount()? {
+            let path = results
+                .GetItemAt(index)?
+                .GetDisplayName(SIGDN_FILESYSPATH)?;
+            paths.push(PathBuf::from(
+                HSTRING::from_wide(path.as_wide()).to_os_string(),
+            ));
+            CoTaskMemFree(Some(path.0.cast()));
+        }
+        Ok(paths)
+    }
+}
+
+/// Zeigt eine Datei im Explorer.
+pub fn show_in_folder(path: &Path) {
+    // In Dateinamen kann kein Anführungszeichen vorkommen.
+    let select = format!("/select,\"{}\"", path.display());
+    let _ = std::process::Command::new("explorer")
+        .raw_arg(select)
+        .spawn();
 }
 
 // ---------- Herunterfahren ----------

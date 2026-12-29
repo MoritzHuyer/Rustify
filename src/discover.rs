@@ -12,6 +12,7 @@ use crate::{
     catalog::Catalog,
     history,
     library::Blocked,
+    local,
     model::{Mix, Page, Route, Section, Track},
     settings,
     taste::{self, Note, Seed, Taste},
@@ -161,6 +162,7 @@ impl Catalog {
         let notes = taste::load();
         let mut wanted: Vec<String> = summary.tracks.iter().map(|(id, _)| id.clone()).collect();
         wanted.extend(notes.iter().map(|note| note.id.clone()));
+        wanted.retain(|id| !local::is_local(id));
         let infos: HashMap<String, Arc<Track>> = self
             .tracks(&wanted)
             .await?

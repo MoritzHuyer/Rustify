@@ -1,6 +1,6 @@
 //! Die Einstellungsseite.
 
-use eframe::egui::{self, Align, Color32, Layout, Sense, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,9 @@ use crate::{
     autopilot::{self, Reaction, Scene},
     brand, desktop,
     dialogs::Dialog,
-    install,
+    equalizer,
+    hotkeys::{self, Corner, Note, Popup, Shortcut, Task},
+    install, local,
     model::{Mix, Route, plural, plural_titles},
     settings::{self, LOUDNESS},
     soloist::{Request, Status},
@@ -34,7 +36,9 @@ impl App {
                 let before = self.prefs.clone();
                 self.look(ui);
                 self.playing(ui, actions);
+                self.local_files(ui, actions);
                 self.autopilot(ui);
+                self.everywhere(ui);
                 self.program(ui);
                 self.updates(ui);
                 self.data(ui);
@@ -151,6 +155,16 @@ impl App {
                         }
                     });
             });
+            let hint = if self.equalizer.on {
+                format!("On · {}", self.equalizer.preset())
+            } else {
+                "Off · more bass, clearer voices or your own sound".into()
+            };
+            row(ui, "Equalizer", &hint, |ui| {
+                if ui.button("Open").clicked() {
+                    self.equalizer_open = true;
+                }
+            });
             let hint = "Opens with your last song and queue";
             row(ui, "Pick up where you left off", hint, |ui| {
                 toggle(ui, &mut self.prefs.resume)
@@ -171,6 +185,35 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Ordner mit eigener Musik
+    fn local_files(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let mut remove = None;
+        card(ui, "Local files", |ui| {
+            let hint = "Play music from this PC. New songs in a folder show up by themselves.";
+            row(ui, "Your own music", hint, |ui| {
+                for (label, folders) in [("Add folder", true), ("Add files", false)] {
+                    if ui.button(label).clicked() {
+                        let list = None;
+                        actions.push(Action::PickFiles { folders, list });
+                    }
+                }
+            });
+            for (index, (folder, count)) in self.folders.iter().enumerate() {
+                let name = folder.file_name().unwrap_or(folder.as_os_str());
+                let hint = format!("{} · {}", plural_titles(*count), folder.display());
+                row(ui, &name.to_string_lossy(), &hint, |ui| {
+                    if ui.button("Remove").clicked() {
+                        remove = Some(index);
+                    }
+                });
+            }
+        });
+        if let Some(index) = remove {
+            let result = local::remove_folder(&self.folders[index].0);
+            self.files_removed(ui.ctx(), result);
+        }
     }
 
     /// Alles zum Autopiloten. Solange er aus ist, steht hier nur der Schalter.
@@ -243,9 +286,193 @@ impl App {
         }
     }
 
+    /// Tasten und Einblendung, die auch in Spielen gehen
+    fn everywhere(&mut self, ui: &mut Ui) {
+        let before = self.hotkeys.clone();
+        card(ui, "In games and other apps", |ui| {
+            let hint = "Control your music without leaving your game";
+            row(ui, "Shortcuts that work everywhere", hint, |ui| {
+                toggle(ui, &mut self.hotkeys.on);
+            });
+            if self.hotkeys.on {
+                self.choose_key(ui);
+                for (index, (_, name)) in Task::ALL.into_iter().enumerate() {
+                    self.key_row(ui, index, name);
+                }
+            }
+            let hint = "A small card in the corner, also on top of most games";
+            row(ui, "Show the current song", hint, |ui| {
+                choice(
+                    ui,
+                    "einblendung",
+                    &mut self.hotkeys.popup,
+                    &Popup::ALL,
+                    140.0,
+                );
+            });
+            if self.hotkeys.popup != Popup::Off {
+                row(ui, "Corner", "On the screen you're using", |ui| {
+                    choice(ui, "ecke", &mut self.hotkeys.corner, &Corner::ALL, 100.0);
+                    if ui.button("Try it").clicked() {
+                        hotkeys::tell(Note::Preview);
+                    }
+                });
+            }
+        });
+        if !self.hotkeys.on {
+            self.choosing_key = None;
+        }
+        if self.hotkeys != before {
+            if let Err(error) = self.hotkeys.save() {
+                self.show_message(format!("Couldn't save your settings: {error}"));
+            }
+            hotkeys::configure(self.hotkeys.clone(), &self.commands);
+            hotkeys::tell(Note::Player(self.player.clone()));
+        }
+    }
+
+    fn key_row(&mut self, ui: &mut Ui, index: usize, name: &str) {
+        let choosing = self.choosing_key == Some(index);
+        let hint = if choosing {
+            "Press the new keys. Esc cancels, Backspace removes them."
+        } else if hotkeys::is_taken(index) {
+            "Another app already uses these keys. Pick different ones."
+        } else {
+            ""
+        };
+        let label = match &self.hotkeys.keys[index] {
+            _ if choosing => "Press keys …".into(),
+            Some(shortcut) => shortcut.label(),
+            None => "None".into(),
+        };
+        row(ui, name, hint, |ui| {
+            let button = egui::Button::new(label).selected(choosing);
+            if ui.add(button.min_size(vec2(160.0, 26.0))).clicked() {
+                self.choosing_key = (!choosing).then_some(index);
+                hotkeys::tell(Note::Hold(!choosing));
+            }
+        });
+    }
+
+    /// Wartet auf die neue Tastenkombination.
+    fn choose_key(&mut self, ui: &Ui) {
+        let Some(index) = self.choosing_key else {
+            return;
+        };
+        let pressed = ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        let Some((key, modifiers)) = pressed else {
+            return;
+        };
+        match (key, Shortcut::new(key, modifiers)) {
+            (egui::Key::Escape, _) => {}
+            (egui::Key::Backspace, _) => self.hotkeys.assign(index, None),
+            (_, Some(shortcut)) => self.hotkeys.assign(index, Some(shortcut)),
+            (_, None) => {
+                self.show_message(
+                    "Use Ctrl or Alt together with a letter, number or arrow.".into(),
+                );
+                return;
+            }
+        }
+        self.stop_choosing_key();
+    }
+
+    pub(crate) fn stop_choosing_key(&mut self) {
+        self.choosing_key = None;
+        hotkeys::tell(Note::Hold(false));
+    }
+
+    /// Das Fenster mit den Klangreglern
+    pub(crate) fn equalizer_window(&mut self, ctx: &egui::Context) {
+        let before = self.equalizer.clone();
+        let mut open = true;
+        let frame = egui::Frame::popup(&ctx.style()).inner_margin(18.0);
+        let window = egui::Modal::new("equalizer".into()).frame(frame);
+        let modal = window.show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.spacing_mut().button_padding = vec2(12.0, 6.0);
+            let hint = if equalizer::has_failed() {
+                "This PC doesn't let Rustify change the sound right now."
+            } else {
+                "Only changes the music in Rustify, nothing else on your PC"
+            };
+            row(ui, "Equalizer", hint, |ui| {
+                toggle(ui, &mut self.equalizer.on);
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (index, hertz) in equalizer::BANDS.into_iter().enumerate() {
+                    let on = self.equalizer.on;
+                    let old = self.equalizer.bands[index];
+                    if let Some(value) = band(ui, index, hertz, old, on) {
+                        self.equalizer.bands[index] = value;
+                        // Wer an einem Regler zieht, will ihn auch hören.
+                        self.equalizer.on = true;
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("klang")
+                    .selected_text(self.equalizer.preset())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for (name, bands) in equalizer::PRESETS {
+                            if ui
+                                .selectable_label(self.equalizer.bands == bands, name)
+                                .clicked()
+                            {
+                                self.equalizer.bands = bands;
+                                self.equalizer.on = true;
+                            }
+                        }
+                    });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        open = false;
+                    }
+                });
+            });
+        });
+        self.equalizer_open = open && !modal.should_close();
+        if self.equalizer != before {
+            equalizer::configure(self.equalizer.clone());
+            self.equalizer_changed = true;
+            if self.equalizer.on != before.on {
+                self.save_equalizer();
+            }
+        }
+        // Beim Ziehen nicht ständig speichern, erst beim Loslassen.
+        if self.equalizer_changed && (!self.equalizer_open || !ctx.input(|i| i.pointer.any_down()))
+        {
+            self.save_equalizer();
+        }
+    }
+
+    fn save_equalizer(&mut self) {
+        self.equalizer_changed = false;
+        if let Err(error) = self.equalizer.save() {
+            self.show_message(format!("Couldn't save your settings: {error}"));
+        }
+        // Den Lautstärkemixer bedient der Thread vom Autopiloten.
+        autopilot::configure(self.autopilot.clone(), &self.commands);
+    }
+
     fn scenes(&mut self, ui: &mut Ui) {
         let mut choices = vec![
             (Route::Liked, "Liked Songs".to_string()),
+            (Route::Local, "Local files".to_string()),
             (Route::Mix(Mix::Discover), "Discover".to_string()),
         ];
         let own = self.library.lists.iter();
@@ -497,6 +724,25 @@ fn section(ui: &mut Ui, title: &str, hint: &str) {
     ui.label(weak(hint, 12.5));
 }
 
+/// Auswahl aus einer festen Liste
+fn choice<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    value: &mut T,
+    all: &[(T, &str)],
+    width: f32,
+) {
+    let label = all.iter().find(|(other, _)| other == value);
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label.map_or("", |(_, label)| label))
+        .width(width)
+        .show_ui(ui, |ui| {
+            for (other, label) in all {
+                ui.selectable_value(value, *other, *label);
+            }
+        });
+}
+
 /// Auswahl in Zehnerschritten
 fn percent(ui: &mut Ui, id: impl std::hash::Hash, value: &mut f32, width: f32) {
     egui::ComboBox::from_id_salt(id)
@@ -522,11 +768,81 @@ fn wide_row(ui: &mut Ui, space: f32, title: &str, hint: &str, control: impl FnOn
         ui.allocate_ui_with_layout(vec2(width, 40.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(strong(title, 14.5));
-            ui.label(weak(hint, 12.5));
+            if hint.is_empty() {
+                // Ohne Erklärung steht der Name auf Höhe des Knopfs.
+                ui.add_space(9.0);
+                ui.label(strong(title, 14.5));
+            } else {
+                ui.label(strong(title, 14.5));
+                ui.label(weak(hint, 12.5));
+            }
         });
         ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
+}
+
+/// Ein senkrechter Klangregler. Liefert den neuen Wert, Doppelklick setzt ihn auf 0.
+fn band(ui: &mut Ui, index: usize, hertz: f32, value: f32, on: bool) -> Option<f32> {
+    const RANGE: f32 = equalizer::RANGE;
+    let (rect, _) = ui.allocate_exact_size(vec2(56.0, 214.0), Sense::hover());
+    let line = Rect::from_center_size(rect.center(), vec2(4.0, 160.0));
+    let area = line.expand2(vec2(22.0, 10.0));
+    let response = ui.interact(
+        area,
+        ui.id().with(("regler", index)),
+        Sense::click_and_drag(),
+    );
+    let place = |value: f32| egui::remap(value, -RANGE..=RANGE, line.bottom()..=line.top());
+
+    let active = response.hovered() || response.dragged();
+    let color = if on {
+        accent()
+    } else {
+        Color32::from_gray(110)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(line, 2.0, Color32::from_gray(75));
+    let zero = Rect::from_center_size(line.center(), vec2(14.0, 1.0));
+    painter.rect_filled(zero, 0.0, Color32::from_gray(110));
+    let filled = Rect::from_two_pos(
+        pos2(line.left(), place(0.0)),
+        pos2(line.right(), place(value)),
+    );
+    painter.rect_filled(filled, 2.0, color);
+    let knob = pos2(line.center().x, place(value));
+    painter.circle_filled(knob, if active { 8.0 } else { 7.0 }, Color32::WHITE);
+    let write = |y: f32, text: String, color: Color32| {
+        let font = egui::FontId::proportional(12.0);
+        let at = pos2(line.center().x, y);
+        painter.text(at, egui::Align2::CENTER_CENTER, text, font, color);
+    };
+    let number = if value == 0.0 {
+        "0".into()
+    } else {
+        format!("{value:+.0}")
+    };
+    write(
+        rect.top() + 8.0,
+        number,
+        if on { TEXT } else { Color32::from_gray(150) },
+    );
+    let name = if hertz < 1000.0 {
+        format!("{hertz:.0}")
+    } else {
+        format!("{:.0}k", hertz / 1000.0)
+    };
+    write(rect.bottom() - 8.0, name, Color32::from_gray(150));
+
+    if response.double_clicked() {
+        return Some(0.0).filter(|new| *new != value);
+    }
+    let wheel = ui::scrolled(ui, area).map(|step| value + (step * 20.0).round());
+    let dragged = (response.dragged() || response.clicked())
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .map(|at| egui::remap(at.y, line.bottom()..=line.top(), -RANGE..=RANGE).round());
+    let new = dragged.or(wheel)?.clamp(-RANGE, RANGE);
+    (new != value).then_some(new)
 }
 
 fn toggle(ui: &mut Ui, on: &mut bool) {

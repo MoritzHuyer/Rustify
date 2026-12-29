@@ -39,6 +39,7 @@ pub enum Icon {
     Warning,
     Check,
     Levels,
+    Folder,
 }
 
 /// Alle Formen liegen auf einem Feld von 24 x 24.
@@ -121,6 +122,8 @@ impl Icon {
                 bar(4.2, 13.2, 5.8, 8.2),
                 bar(14.0, 13.2, 5.8, 8.2),
             ],
+            // Lasche und Mappe, dazwischen dieselbe schmale Lücke wie überall
+            Self::Folder => vec![bar(2.4, 4.0, 8.8, 3.2), bar(2.4, 8.4, 19.2, 11.6)],
             // Ein Herz aus Balken: die ganze Form mit schmalen Lücken
             Self::Heart => vec![
                 disc(7.2, 8.6, 5.4),
@@ -399,7 +402,7 @@ fn to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 31] = [
+    const ALL: [Icon; 32] = [
         Icon::Home,
         Icon::Compass,
         Icon::Person,
@@ -431,6 +434,7 @@ mod tests {
         Icon::Warning,
         Icon::Check,
         Icon::Levels,
+        Icon::Folder,
     ];
 
     #[test]

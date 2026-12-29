@@ -1,11 +1,14 @@
 //! Entscheidet, was als Nächstes gespielt wird. Soloist spielt einzelne Titel,
 //! die Reihenfolge (Zufall, Wiederholen, Weiter) bestimmt Rustify hier selbst.
+//! Eigene Dateien spielt `local_player.rs`, beides steht in derselben Warteschlange.
 
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::{
+    local,
+    local_player::{News, Order, Report},
     queue::Queue,
     soloist::{Item, command, command_with},
 };
@@ -19,6 +22,8 @@ const NEARLY_OVER_MS: u32 = 3000;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(12);
 /// So viele Titel hintereinander dürfen nicht starten, bevor Rustify anhält.
 const MAX_FAILURES: u8 = 3;
+/// So lange nach dem Wechsel zu einer eigenen Datei kann Soloist noch einmal loslegen.
+const SETTLE: Duration = Duration::from_secs(3);
 
 pub const NO_TRACKS: &str = "There's nothing to play here.";
 
@@ -58,6 +63,12 @@ pub struct Playback {
     duration_ms: u32,
     /// Befehle, die noch an Soloist geschickt werden müssen
     outbox: Vec<Value>,
+    /// Seit wann eine eigene Datei dran ist. Soloist hat dann Pause.
+    local_since: Option<Instant>,
+    /// Was Soloist zuletzt gemeldet hat, während eine eigene Datei dran ist
+    waiting_item: Option<Item>,
+    /// Aufträge für eigene Dateien
+    orders: Vec<Order>,
     error: Option<String>,
 }
 
@@ -78,6 +89,9 @@ impl Playback {
             since: now,
             duration_ms: 0,
             outbox: Vec::new(),
+            local_since: None,
+            waiting_item: None,
+            orders: Vec::new(),
             error: None,
         }
     }
@@ -105,6 +119,15 @@ impl Playback {
 
     pub fn take_commands(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.outbox)
+    }
+
+    pub fn take_orders(&mut self) -> Vec<Order> {
+        std::mem::take(&mut self.orders)
+    }
+
+    /// Ist gerade eine eigene Datei dran?
+    pub fn is_local(&self) -> bool {
+        self.local_since.is_some()
     }
 
     pub fn take_error(&mut self) -> Option<String> {
@@ -171,7 +194,11 @@ impl Playback {
         if self.phase == Phase::Idle {
             self.start(tracks, Some(0), now);
         } else if self.external {
-            for id in tracks {
+            if tracks.iter().any(|id| local::is_local(id)) {
+                let message = "Your own files can't be queued while another Spotify app plays.";
+                self.error = Some(message.into());
+            }
+            for id in tracks.iter().filter(|id| !local::is_local(id)) {
                 let uri = format!("spotify:track:{id}");
                 self.outbox.push(command_with("add_to_queue", "uri", uri));
             }
@@ -189,7 +216,7 @@ impl Playback {
 
     pub fn toggle_pause(&mut self, now: Instant) {
         // Lief die Musik inzwischen auf einem anderen Gerät, muss der Titel neu gestartet werden.
-        let taken_away = self.paused && !self.external && !self.prepared;
+        let taken_away = self.paused && !self.external && !self.prepared && !self.is_local();
         match self.phase {
             Phase::Idle => return,
             Phase::Running if !taken_away => {}
@@ -197,13 +224,28 @@ impl Playback {
                 let position_ms = self.position_ms;
                 self.play_current(now);
                 self.set_position(position_ms, now);
-                self.seek_to = Some(position_ms).filter(|ms| *ms > 0);
+                if let Some(Order::Play {
+                    position_ms: from, ..
+                }) = self
+                    .orders
+                    .last_mut()
+                    .filter(|_| self.local_since.is_some())
+                {
+                    *from = position_ms;
+                } else {
+                    self.seek_to = Some(position_ms).filter(|ms| *ms > 0);
+                }
                 return;
             }
             Phase::Loading { .. } => {}
         }
-        self.outbox
-            .push(command(if self.paused { "play" } else { "pause" }));
+        if !self.paused {
+            self.send_pause();
+        } else if self.is_local() {
+            self.orders.push(Order::Resume);
+        } else {
+            self.outbox.push(command("play"));
+        }
         self.set_paused(!self.paused, now);
     }
 
@@ -229,8 +271,12 @@ impl Playback {
 
     pub fn seek(&mut self, position_ms: u32, now: Instant) {
         if self.phase == Phase::Running {
-            self.outbox
-                .push(command_with("seek", "position_ms", position_ms));
+            if self.is_local() {
+                self.orders.push(Order::Seek(position_ms));
+            } else {
+                self.outbox
+                    .push(command_with("seek", "position_ms", position_ms));
+            }
             self.set_position(position_ms, now);
         } else if self.phase == Phase::Restored {
             self.set_position(position_ms, now);
@@ -238,6 +284,7 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
+        self.leave_local();
         self.phase = Phase::Idle;
         self.external = false;
         self.stop_after = false;
@@ -249,6 +296,10 @@ impl Playback {
     // ---------- Von Soloist ----------
 
     pub fn on_item(&mut self, item: Item, now: Instant) {
+        if self.is_local() {
+            self.waiting_item = Some(item);
+            return;
+        }
         let uri = item.uri.clone();
         let before = self.item.replace(item);
         match &self.phase {
@@ -281,6 +332,20 @@ impl Playback {
     }
 
     pub fn on_playing(&mut self, playing: Option<bool>, now: Instant) {
+        if let Some(since) = self.local_since {
+            if playing != Some(true) {
+                return;
+            }
+            if now.saturating_duration_since(since) < SETTLE {
+                // Soloist hat die Pause verpasst, weil es gerade noch einen Titel geladen hat.
+                self.outbox.push(command("pause"));
+            } else if self.waiting_item.is_some() {
+                // Jemand hat in einer anderen Spotify-App Musik gestartet.
+                self.leave_local();
+                self.adopt_external(now);
+            }
+            return;
+        }
         let requested = self.requested_uri();
         let is_ours = self.item.as_ref().map(|item| &item.uri) == requested.as_ref();
         match (&self.phase, playing) {
@@ -301,6 +366,9 @@ impl Playback {
     }
 
     pub fn on_position(&mut self, ms: u32, now: Instant) {
+        if self.is_local() {
+            return;
+        }
         if let Phase::Loading { .. } = self.phase {
             // Derselbe Titel noch einmal: Hier meldet Soloist nur die neue Position.
             let same = self.item.as_ref().map(|item| &item.uri) == self.requested_uri().as_ref();
@@ -330,12 +398,83 @@ impl Playback {
         // Die eigene Warteschlange bleibt, damit es danach weitergehen kann.
         self.item = None;
         self.outbox.clear();
+        if self.is_local() {
+            // Eigene Dateien brauchen Soloist nicht.
+            self.waiting_item = None;
+            self.prepared = false;
+            return;
+        }
         self.suspend(now);
+    }
+
+    // ---------- Von eigenen Dateien ----------
+
+    pub fn on_report(&mut self, report: Report, now: Instant) {
+        // Verspätete Meldungen zu einem Titel, der gar nicht mehr dran ist
+        if !self.is_local() || report.start != self.starts {
+            return;
+        }
+        match (&self.phase, report.news) {
+            (Phase::Loading { .. }, News::Started { duration_ms }) => {
+                self.phase = Phase::Running;
+                self.failures = 0;
+                self.duration_ms = duration_ms;
+                self.set_position(self.position_ms, now);
+            }
+            (Phase::Running, News::Position(ms)) => self.set_position(ms, now),
+            (Phase::Running, News::Ended) => self.finished(now),
+            (Phase::Loading { .. } | Phase::Running, News::Failed(message)) => {
+                self.skip_broken(Some(message), now);
+            }
+            (Phase::Loading { .. } | Phase::Running, News::NoSound(message)) => {
+                self.error = Some(message);
+                self.suspend(now);
+            }
+            _ => {}
+        }
+    }
+
+    /// Dieser Titel ging nicht, also der nächste. Nach mehreren Fehlern ist Pause.
+    fn skip_broken(&mut self, message: Option<String>, now: Instant) {
+        self.failures += 1;
+        if self.failures < MAX_FAILURES && self.queue.advance(false) {
+            self.error = Some(match message {
+                Some(message) => format!("{message} It was skipped."),
+                None => "A song couldn't start and was skipped.".into(),
+            });
+            self.play_current(now);
+        } else {
+            self.failures = 0;
+            self.error = Some(message.unwrap_or_else(|| {
+                "Music can't start right now. Check your internet connection.".into()
+            }));
+            if !self.is_local() {
+                self.outbox.push(command("pause"));
+            }
+            self.suspend(now);
+        }
+    }
+
+    /// Ab jetzt kommt die Musik wieder von Soloist (oder gar nicht).
+    fn leave_local(&mut self) {
+        if self.local_since.take().is_some() {
+            self.orders.push(Order::Stop);
+            self.item = self.waiting_item.take();
+        }
+    }
+
+    fn send_pause(&mut self) {
+        if self.is_local() {
+            self.orders.push(Order::Pause);
+        } else {
+            self.outbox.push(command("pause"));
+        }
     }
 
     /// Anhalten, aber die eigene Warteschlange behalten.
     fn suspend(&mut self, now: Instant) {
         let position_ms = self.seek_to.take().unwrap_or(self.position(now));
+        self.leave_local();
         self.prepared = false;
         if self.current_id().is_some() {
             self.phase = Phase::Restored;
@@ -352,6 +491,8 @@ impl Playback {
     pub fn deadline(&self) -> Option<Instant> {
         match self.phase {
             Phase::Loading { since, .. } => Some(since + LOAD_TIMEOUT),
+            // Eigene Dateien melden selbst, wenn sie zu Ende sind.
+            Phase::Running if self.is_local() => None,
             Phase::Running if !self.paused && !self.external && self.duration_ms > 0 => {
                 let left = self.duration_ms.saturating_sub(self.position_ms);
                 let left = Duration::from_millis(left.into()).saturating_sub(SWITCH_BEFORE_END);
@@ -366,17 +507,10 @@ impl Playback {
             return;
         }
         if let Phase::Loading { .. } = self.phase {
-            self.failures += 1;
-            if self.failures < MAX_FAILURES && self.queue.advance(false) {
-                self.error = Some("A song couldn't start and was skipped.".into());
-                self.play_current(now);
-            } else {
-                self.failures = 0;
-                self.error =
-                    Some("Music can't start right now. Check your internet connection.".into());
-                self.suspend(now);
-                self.outbox.push(command("pause"));
-            }
+            let message = self
+                .is_local()
+                .then(|| "This file takes too long.".to_string());
+            self.skip_broken(message, now);
         } else {
             self.finished(now);
         }
@@ -389,9 +523,14 @@ impl Playback {
     }
 
     fn play_current(&mut self, now: Instant) {
-        let Some(uri) = self.requested_uri() else {
+        let Some(id) = self.queue.current().map(String::from) else {
             return;
         };
+        if local::is_local(&id) {
+            return self.play_file(id, now);
+        }
+        self.leave_local();
+        let uri = format!("spotify:track:{id}");
         if !self.prepared {
             self.outbox.push(command("activate"));
             for option in ["set_shuffle", "set_repeat_track", "set_repeat_context"] {
@@ -406,6 +545,32 @@ impl Playback {
         self.phase = Phase::Loading {
             since: now,
             previous,
+        };
+        self.external = false;
+        self.paused = false;
+        self.duration_ms = 0;
+        self.set_position(0, now);
+    }
+
+    fn play_file(&mut self, id: String, now: Instant) {
+        if !self.is_local() {
+            let audible = matches!(self.phase, Phase::Running | Phase::Loading { .. });
+            if audible && !self.paused {
+                self.outbox.push(command("pause"));
+            }
+            self.waiting_item = self.item.take();
+            self.local_since = Some(now);
+        }
+        self.starts += 1;
+        self.seek_to = None;
+        self.orders.push(Order::Play {
+            id,
+            start: self.starts,
+            position_ms: 0,
+        });
+        self.phase = Phase::Loading {
+            since: now,
+            previous: None,
         };
         self.external = false;
         self.paused = false;
@@ -447,12 +612,14 @@ impl Playback {
     fn finished(&mut self, now: Instant) {
         if std::mem::take(&mut self.stop_after) {
             // Beim nächsten "Abspielen" geht es dann mit dem folgenden Titel weiter.
-            self.outbox.push(command("pause"));
+            self.send_pause();
             self.set_paused(true, now);
         } else if self.queue.advance(true) {
             self.play_current(now);
         } else {
-            self.outbox.push(command("pause"));
+            if !self.is_local() {
+                self.outbox.push(command("pause"));
+            }
             self.stop();
         }
     }
@@ -709,6 +876,137 @@ mod tests {
         p.toggle_pause(later);
         assert_eq!(p.take_commands()[0], command("activate"));
         assert_eq!(p.position(later), 20_000);
+    }
+
+    const FILE: &str = "local-0011223344556677";
+    const OTHER: &str = "local-8899aabbccddeeff";
+
+    fn news(p: &Playback, news: News) -> Report {
+        Report {
+            start: p.starts,
+            news,
+        }
+    }
+
+    fn files(p: &mut Playback) -> Vec<(String, u32)> {
+        let orders = p.take_orders().into_iter();
+        orders
+            .filter_map(|order| match order {
+                Order::Play {
+                    id, position_ms, ..
+                } => Some((id, position_ms)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mixes_own_files_and_spotify() {
+        let (mut p, now) = started(&["a", FILE, "b"]);
+        p.on_deadline(p.deadline().unwrap());
+        // Soloist macht Pause, die eigene Datei ist dran.
+        assert_eq!(p.take_commands(), [command("pause")]);
+        assert_eq!(files(&mut p), [(FILE.to_string(), 0)]);
+        p.on_report(news(&p, News::Started { duration_ms: 9000 }), now);
+        assert_eq!(p.deadline(), None);
+        // Was Soloist jetzt noch meldet, ändert nichts.
+        p.on_playing(Some(false), now);
+        p.on_position(59_950, now);
+        assert_eq!((p.current_id(), p.paused), (Some(FILE), false));
+        assert_eq!(p.position(now + Duration::from_secs(4)), 4000);
+        // Legt es doch noch los, bekommt es noch einmal gesagt, dass Pause ist.
+        p.on_playing(Some(true), now + Duration::from_secs(1));
+        assert_eq!(p.take_commands(), [command("pause")]);
+
+        p.on_report(news(&p, News::Ended), now);
+        assert_eq!(p.take_orders(), [Order::Stop]);
+        assert_eq!(played(&mut p), ["b"]);
+        // Eine verspätete Meldung der Datei zählt nicht mehr.
+        p.on_report(news(&p, News::Ended), now);
+        p.on_item(item("b"), now);
+        assert_eq!((p.current_id(), p.is_local()), (Some("b"), false));
+    }
+
+    #[test]
+    fn controls_own_files() {
+        let now = Instant::now();
+        let mut p = Playback::new(now);
+        p.start(vec![FILE.into(), OTHER.into()], Some(0), now);
+        // Soloist wird dafür gar nicht gebraucht.
+        assert!(p.take_commands().is_empty());
+        assert_eq!(files(&mut p).len(), 1);
+        p.on_report(news(&p, News::Started { duration_ms: 9000 }), now);
+        p.toggle_pause(now);
+        p.seek(5000, now);
+        p.toggle_pause(now);
+        assert_eq!(
+            p.take_orders(),
+            [Order::Pause, Order::Seek(5000), Order::Resume]
+        );
+        p.on_disconnected(now);
+        assert_eq!((p.current_id(), p.paused), (Some(FILE), false));
+        // Kaputte Dateien werden übersprungen, die letzte hält an.
+        p.on_report(news(&p, News::Failed("Broken.".into())), now);
+        assert_eq!(p.take_error().unwrap(), "Broken. It was skipped.");
+        assert_eq!(files(&mut p), [(OTHER.to_string(), 0)]);
+        p.on_report(news(&p, News::Failed("Broken.".into())), now);
+        assert_eq!((p.current_id(), p.paused), (Some(OTHER), true));
+        assert!(p.take_commands().is_empty());
+    }
+
+    #[test]
+    fn continues_own_files_where_they_stopped() {
+        let now = Instant::now();
+        let mut p = Playback::new(now);
+        p.start(vec![FILE.into()], None, now);
+        p.on_report(
+            news(
+                &p,
+                News::Started {
+                    duration_ms: 90_000,
+                },
+            ),
+            now,
+        );
+        let saved = p.save(now + Duration::from_secs(20)).unwrap();
+        let mut p = Playback::new(now);
+        p.restore(&saved, now);
+        assert!(p.take_orders().is_empty());
+        p.toggle_pause(now);
+        assert_eq!(files(&mut p), [(FILE.to_string(), 20_000)]);
+        p.on_report(
+            news(
+                &p,
+                News::Started {
+                    duration_ms: 90_000,
+                },
+            ),
+            now,
+        );
+        assert_eq!(p.position(now), 20_000);
+        assert!(p.take_commands().is_empty());
+        // Der Einschlaf-Timer hält am Ende an, danach geht es mit dem Nächsten weiter.
+        p.enqueue(vec!["a".into()], false, now);
+        p.stop_after = true;
+        p.on_report(news(&p, News::Ended), now);
+        assert_eq!((p.take_orders(), p.paused), (vec![Order::Pause], true));
+        p.toggle_pause(now);
+        p.on_report(news(&p, News::Ended), now);
+        assert_eq!(played(&mut p), ["a"]);
+    }
+
+    #[test]
+    fn another_app_takes_over_from_own_files() {
+        let (mut p, now) = started(&["a", FILE]);
+        p.next(now);
+        p.on_report(news(&p, News::Started { duration_ms: 9000 }), now);
+        p.take_orders();
+        let later = now + Duration::from_secs(8);
+        p.on_item(item("handy"), later);
+        assert_eq!(p.current_id(), Some(FILE));
+        p.on_playing(Some(true), later);
+        assert_eq!(p.take_orders(), [Order::Stop]);
+        assert_eq!(p.external_item().unwrap().uri, "spotify:track:handy");
     }
 
     #[test]

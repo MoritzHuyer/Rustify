@@ -4,6 +4,10 @@
 param([string]$Exe)
 $ErrorActionPreference = 'Stop'
 if (-not $Exe) {
+    # Der Name des Windows-Kontos soll nicht im fertigen Programm stehen. Diese Angaben ersetzen
+    # die aus .cargo\config.toml, darum steht crt-static hier noch einmal.
+    $flags = '-Ctarget-feature=+crt-static', "--remap-path-prefix=$env:USERPROFILE=home"
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
     cargo build --release --manifest-path "$PSScriptRoot\Cargo.toml"
     if ($LASTEXITCODE -ne 0) { throw 'Der Bau hat nicht geklappt.' }
     $Exe = "$PSScriptRoot\target\release\rustify.exe"

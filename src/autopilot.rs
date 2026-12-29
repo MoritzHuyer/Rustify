@@ -42,15 +42,18 @@ use windows::{
     core::{BOOL, Interface},
 };
 
-use crate::{model::Route, settings, worker::Command};
+use crate::{equalizer, local_player, model::Route, settings, worker::Command};
 
 /// So oft werden die Lautstärken angeschaut, solange Musik läuft.
 const STEP: Duration = Duration::from_millis(50);
 /// Sonst reicht es, ab und zu nach den Programmen zu sehen.
 const REST: Duration = Duration::from_millis(500);
 const LOOK_AROUND: Duration = Duration::from_millis(1500);
-/// Leiser zählt nicht als Ton (etwa -46 Dezibel).
-const LOUD: f32 = 0.005;
+/// Leiser zählt nicht als Ton (etwa -36 Dezibel).
+const LOUD: f32 = 0.015;
+/// Manche Programme geben die Musik selbst ganz leise wieder mit aus, Discord zum Beispiel
+/// 0,7 % davon. Erst was deutlich lauter ist, kommt wirklich von dort.
+const ECHO: f32 = 0.03;
 
 /// Sprechen: Die Musik wird leiser.
 const VOICE: [&str; 8] = [
@@ -196,6 +199,8 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 static STATUS: Mutex<Option<Status>> = Mutex::new(None);
 static PLAYER: AtomicU32 = AtomicU32::new(0);
 static PLAYING: AtomicBool = AtomicBool::new(false);
+/// So laut sollen eigene Dateien gerade sein (1.0: normal). Soloist regelt der Mixer.
+static GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static READY: AtomicBool = AtomicBool::new(false);
 static FORGET: AtomicBool = AtomicBool::new(false);
 static CLOSING: AtomicBool = AtomicBool::new(false);
@@ -204,14 +209,36 @@ static THREAD: OnceLock<Thread> = OnceLock::new();
 /// Nimmt die Einstellungen an. Ist der Autopilot aus, läuft auch kein Hintergrund-Thread.
 pub fn configure(config: Config, commands: &UnboundedSender<Command>) {
     // Nach einem Absturz kann die Musik noch leise gestellt sein. Dann einmal aufräumen.
-    let needed = config.on || level_file().exists();
+    let needed = config.on || level_file().exists() || equalizer::was_used();
     *CONFIG.lock().unwrap() = Some(config);
-    if let Some(thread) = THREAD.get() {
-        thread.unpark();
-    } else if needed {
+    if needed {
         let commands = commands.clone();
         THREAD.get_or_init(|| std::thread::spawn(|| run(commands)).thread().clone());
     }
+    wake();
+}
+
+pub fn wake() {
+    if let Some(thread) = THREAD.get() {
+        thread.unpark();
+    }
+}
+
+pub fn player() -> u32 {
+    PLAYER.load(Ordering::Relaxed)
+}
+
+pub fn is_playing() -> bool {
+    PLAYING.load(Ordering::Relaxed)
+}
+
+/// Wie viel leiser die Musik gerade sein soll, für alles, was Rustify selbst ausgibt
+pub fn gain() -> f32 {
+    f32::from_bits(GAIN.load(Ordering::Relaxed))
+}
+
+pub fn is_closing() -> bool {
+    CLOSING.load(Ordering::Relaxed)
 }
 
 /// Von diesem Programm kommt die Musik.
@@ -223,10 +250,9 @@ pub fn set_player(id: u32) {
 }
 
 pub fn set_playing(playing: bool) {
-    if PLAYING.swap(playing, Ordering::Relaxed) != playing
-        && let Some(thread) = THREAD.get()
-    {
-        thread.unpark();
+    if PLAYING.swap(playing, Ordering::Relaxed) != playing {
+        wake();
+        equalizer::wake();
     }
 }
 
@@ -259,6 +285,11 @@ pub fn shut_down() {
 }
 
 // ---------- Entscheiden (ohne Windows, darum gut zu testen) ----------
+
+/// Ob ein Programm wirklich selbst zu hören ist. `music`: wie laut die Musik gerade ist
+fn is_audible(peak: f32, music: f32) -> bool {
+    peak > LOUD.max(music * ECHO)
+}
 
 /// Macht aus einem flackernden Pegel ein ruhiges "da redet jemand".
 #[derive(Default)]
@@ -415,18 +446,26 @@ fn run(commands: UnboundedSender<Command>) {
         let config = CONFIG.lock().unwrap().clone().unwrap_or_default();
         let closing = CLOSING.load(Ordering::Relaxed);
         if closing || !config.on {
+            GAIN.store(1.0f32.to_bits(), Ordering::Relaxed);
             if !closing {
                 mixer.look_around();
             }
-            mixer.set_gain(1.0);
+            let equalizer = equalizer::is_active() && !closing;
+            mixer.set(1.0, if equalizer { equalizer::QUIET } else { 1.0 });
             if pilot.paused_at.is_some() && !closing {
                 let _ = commands.send(Command::AutoPause(false));
             }
             (pilot, stage) = (Pilot::default(), Stage::default());
             *STATUS.lock().unwrap() = None;
             // Ohne Soloist lässt sich noch nichts zurückstellen, dann später noch einmal.
-            if mixer.touched && !closing {
+            if equalizer {
+                std::thread::park_timeout(LOOK_AROUND);
+            } else if mixer.touched && !closing {
                 std::thread::park_timeout(Duration::from_secs(3));
+            } else if equalizer::was_used() && !closing {
+                // Ein Gerät, das erst jetzt wieder da ist, kann noch leise gestellt sein.
+                (mixer, looked) = (Mixer::default(), None);
+                std::thread::park_timeout(Duration::from_secs(10));
             } else {
                 (mixer, looked) = (Mixer::default(), None);
                 std::thread::park();
@@ -485,7 +524,9 @@ fn run(commands: UnboundedSender<Command>) {
         let target = normal * if lowered { config.quiet } else { 1.0 };
         let gain = fade(mixer.gain, target, now - before);
         before = now;
-        mixer.set_gain(gain);
+        GAIN.store(gain.to_bits(), Ordering::Relaxed);
+        let equalizer = equalizer::is_active();
+        mixer.set(gain, if equalizer { equalizer::QUIET } else { 1.0 });
         report(&mixer, &pilot, &stage, lowered, lower, pause);
         let resting = !busy && gain == target;
         std::thread::park_timeout(if resting { REST } else { STEP });
@@ -528,6 +569,8 @@ struct Mixer {
     touched: bool,
     /// Um so viel ist die Musik gerade leiser als normal (1.0: gar nicht).
     gain: f32,
+    /// Dazu kommt der Equalizer: Er gibt den Ton selbst aus, Soloist ist dann fast stumm.
+    factor: f32,
     /// Wie laut Soloist im Mixer eigentlich eingestellt ist
     normal: Option<f32>,
 }
@@ -539,6 +582,7 @@ impl Default for Mixer {
             running: HashMap::new(),
             touched: false,
             gain: 1.0,
+            factor: 1.0,
             normal: None,
         }
     }
@@ -555,12 +599,26 @@ impl Mixer {
         if let Some(level) = left_over.ok().and_then(|text| text.trim().parse().ok()) {
             self.normal = Some(level);
             self.touched = true;
-        } else if self.gain == 1.0 {
+        } else if !self.touched {
             let player = self.sounds.iter().find(|sound| sound.is_player);
             self.normal = player.and_then(|sound| unsafe { sound.volume.GetMasterVolume() }.ok());
+            // So leise stellt es niemand mit Absicht, das ist vom Equalizer übrig geblieben.
+            if self
+                .normal
+                .is_some_and(|level| level <= equalizer::QUIET * 1.2)
+            {
+                self.normal = Some(1.0);
+                self.touched = true;
+            }
         }
+        let players = self.sounds.iter().filter(|sound| sound.is_player);
+        equalizer::set_players(
+            players
+                .map(|sound| (sound.meter.clone(), sound.volume.clone()))
+                .collect(),
+        );
         // Nach einem Neustart von Soloist gilt die Lautstärke für den neuen Ton noch nicht.
-        self.apply();
+        self.settle();
     }
 
     fn front(&self) -> Option<String> {
@@ -578,9 +636,16 @@ impl Mixer {
 
     /// Programme, die gerade zu hören sind
     fn loud(&self) -> Vec<String> {
-        let others = self.sounds.iter().filter(|sound| !sound.is_player);
+        let peak = |sound: &Sound| unsafe { sound.meter.GetPeakValue() }.unwrap_or(0.0);
+        let (player, others): (Vec<_>, Vec<_>) =
+            self.sounds.iter().partition(|sound| sound.is_player);
+        // Windows misst, bevor der Mixer die Musik leiser macht.
+        let music = player.into_iter().map(peak).fold(0.0, f32::max);
+        let music = music * self.gain * self.normal.unwrap_or(1.0);
+        let music = music.max(local_player::level());
         others
-            .filter(|sound| unsafe { sound.meter.GetPeakValue() }.is_ok_and(|peak| peak > LOUD))
+            .into_iter()
+            .filter(|sound| is_audible(peak(sound), music))
             .map(|sound| sound.program.clone())
             .collect()
     }
@@ -597,19 +662,24 @@ impl Mixer {
             .collect()
     }
 
-    fn set_gain(&mut self, gain: f32) {
-        if gain == self.gain && (gain < 1.0 || !self.touched) {
-            return;
+    fn set(&mut self, gain: f32, factor: f32) {
+        if (gain, factor) != (self.gain, self.factor) {
+            (self.gain, self.factor) = (gain, factor);
+            self.settle();
         }
-        self.gain = gain;
+    }
+
+    /// Stellt den Mixer so ein, wie es gerade sein soll.
+    fn settle(&mut self) {
         let Some(normal) = self.normal else { return };
-        if gain < 1.0 && !self.touched {
+        let changed = self.gain * self.factor < 1.0;
+        if changed && !self.touched {
             // Erst merken, dann ändern: Nach einem Absturz lässt es sich so zurückstellen.
             let saved = settings::replace_file(&level_file(), normal.to_string().as_bytes());
             self.touched = saved.is_ok();
         }
         self.apply();
-        if gain == 1.0 && self.sounds.iter().any(|sound| sound.is_player) {
+        if !changed && self.touched && self.sounds.iter().any(|sound| sound.is_player) {
             let _ = fs::remove_file(level_file());
             self.touched = false;
         }
@@ -622,7 +692,7 @@ impl Mixer {
             return;
         }
         for sound in self.sounds.iter().filter(|sound| sound.is_player) {
-            let level = (normal * self.gain).clamp(0.0, 1.0);
+            let level = (normal * self.gain * self.factor).clamp(0.0, 1.0);
             let _ = unsafe { sound.volume.SetMasterVolume(level, std::ptr::null()) };
         }
     }
@@ -796,6 +866,19 @@ mod tests {
     }
 
     #[test]
+    fn ignores_the_echo_of_the_music() {
+        // In einem echten Gespräch gemessen: Pegel von Discord und der Musik
+        for (discord, music) in [(0.0062, 0.88), (0.0063, 0.891), (0.0058, 0.823)] {
+            assert!(!is_audible(discord, music));
+        }
+        // Kurz nach dem Leiserwerden hinkt das Echo der Musik hinterher.
+        assert!(!is_audible(0.0062, 0.875 * 0.3));
+        for (discord, music) in [(0.1705, 0.178), (0.5740, 0.202), (0.0708, 0.232)] {
+            assert!(is_audible(discord, music));
+        }
+    }
+
+    #[test]
     fn makes_room_for_voices() {
         let mut room = Room::new();
         assert!(!room.wait(200, true, false), "kurzer Ton zählt nicht");
@@ -902,7 +985,7 @@ mod tests {
             let Sound {
                 program, is_player, ..
             } = &sound;
-            println!("{program}: Soloist {is_player}, Regler {level:.2}, Pegel {peak:.3}");
+            println!("{program}: Soloist {is_player}, Regler {level:.3}, Pegel {peak:.3}");
         }
     }
 

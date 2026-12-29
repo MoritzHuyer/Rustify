@@ -62,13 +62,22 @@ impl MediaKeys {
         if self.track != id {
             if let Some(track) = &player.track {
                 let artists: Vec<&str> = track.artists.iter().map(|a| a.name.as_str()).collect();
-                let _ = self.controls.set_metadata(MediaMetadata {
+                let artists = artists.join(", ");
+                let info = |cover_url| MediaMetadata {
                     title: Some(&track.name),
-                    artist: Some(&artists.join(", ")),
+                    artist: Some(&artists),
                     album: Some(&track.album.name),
-                    cover_url: track.cover.as_deref(),
+                    cover_url,
                     duration: Some(Duration::from_millis(track.duration_ms.into())),
-                });
+                };
+                // Lieber ohne Bild als gar nicht
+                if self
+                    .controls
+                    .set_metadata(info(track.cover.as_deref()))
+                    .is_err()
+                {
+                    let _ = self.controls.set_metadata(info(None));
+                }
             }
             self.track = id;
         }

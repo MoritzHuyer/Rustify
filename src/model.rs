@@ -19,6 +19,8 @@ pub enum Route {
     Mix(Mix),
     /// Eigene Liste, die es nur in Rustify gibt
     Own(String),
+    /// Eigene Musikdateien von diesem PC
+    Local,
     /// Gesperrte Titel und Künstler
     Blocked,
     Settings,

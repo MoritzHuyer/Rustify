@@ -12,7 +12,7 @@ use crate::{
     icons::Icon,
     model::{ArtistInfo, Lyrics, PlayerState, Route},
     panel::{LyricsView, Panel, current_line},
-    ui::{Action, TEXT, View, WEAK, accent, draw_text, headline, strong, weak},
+    ui::{Action, TEXT, View, WEAK, accent, draw_text, headline, home_of, strong, weak},
 };
 
 /// Dunkle Fläche in der Farbe des Covers
@@ -67,7 +67,7 @@ impl View<'_> {
                     .paint_sized(ui, cover, track.cover_large.as_deref(), false, true);
                 let response = response.on_hover_cursor(CursorIcon::PointingHand);
                 if response.clicked() {
-                    self.go(Route::Album(track.album.id.clone()));
+                    self.go(home_of(track));
                 }
                 response.context_menu(|ui| self.track_menu(ui, track, &Route::Home));
                 ui.add_space(10.0);

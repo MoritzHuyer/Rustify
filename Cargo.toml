@@ -1,6 +1,6 @@
 [package]
 name = "rustify"
-version = "1.8.0"
+version = "1.11.0"
 edition = "2024"
 description = "A lean music player, written in Rust"
 
@@ -28,6 +28,13 @@ futures-util = "0.3"
 reqwest = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
+# Eigene Musikdateien: Ton entpacken, Titel und Cover lesen
+symphonia = { version = "0.6", default-features = false, features = [
+    "mp3", "aac", "alac", "flac", "vorbis", "pcm", "adpcm",
+    "ogg", "wav", "aiff", "isomp4", "all-meta", "opt-simd",
+] }
+lofty = "0.26"
+
 # Medientasten der Tastatur und die Medienanzeige von Windows
 souvlaki = { version = "0.8", default-features = false }
 raw-window-handle = "0.6"
@@ -45,9 +52,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -68,6 +78,13 @@ log = "0.4"
 
 [build-dependencies]
 winresource = "0.1"
+
+# Testversionen ohne die riesigen Infos zur Fehlersuche, sonst wird der Ordner "target" viele GB groß.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 opt-level = 3

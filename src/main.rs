@@ -14,16 +14,21 @@ mod desktop;
 mod details;
 mod dialogs;
 mod discover;
+mod equalizer;
 mod filter;
 mod fonts;
 mod history;
+mod hotkeys;
 mod icons;
 mod install;
 mod library;
 mod liked;
+mod local;
+mod local_player;
 mod media;
 mod meter;
 mod model;
+mod overlay;
 mod panel;
 mod playback;
 mod preferences;
@@ -44,6 +49,7 @@ mod worker;
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc::Receiver},
     time::{Duration, Instant},
@@ -57,7 +63,7 @@ use filter::Filter;
 use fonts::Fonts;
 use icons::Icon;
 use library::Library;
-use model::{ArtistInfo, Card, Mix, Page, PlayerState, Route, Track, plural_titles};
+use model::{ArtistInfo, Card, Mix, Page, PlayerState, Route, Track, plural, plural_titles};
 use panel::{LyricsView, Panel};
 use recent::Recent;
 use settings::Prefs;
@@ -170,6 +176,13 @@ struct App {
     home_since: Option<Instant>,
     dialog: Option<Dialog>,
     details: Option<Details>,
+    equalizer: equalizer::Settings,
+    hotkeys: hotkeys::Config,
+    /// Für diese Aufgabe wird gerade eine neue Tastenkombination gedrückt.
+    choosing_key: Option<usize>,
+    equalizer_open: bool,
+    /// Verstellt, aber noch nicht gespeichert
+    equalizer_changed: bool,
     tracks: HashMap<String, Arc<Track>>,
     requested: HashSet<String>,
     covers: Covers,
@@ -188,6 +201,10 @@ struct App {
     autopilot: autopilot::Config,
     /// Gerade offene Programme zum Auswählen, und seit wann diese Liste gilt
     open_programs: Option<(Instant, Vec<(String, String)>)>,
+    /// Ordner mit eigenen Dateien und wie viele Titel daraus kommen
+    folders: Vec<(PathBuf, usize)>,
+    /// So oft werden gerade eigene Dateien gelesen.
+    adding: usize,
     autostart: bool,
     /// Ohne Fenster gestartet und seitdem noch nicht geöffnet
     start_hidden: bool,
@@ -239,7 +256,11 @@ impl App {
         let start_hidden = start_hidden && desktop::has_tray();
         eframe::START_HIDDEN.store(start_hidden, std::sync::atomic::Ordering::Relaxed);
         let autopilot = autopilot::Config::load();
+        let equalizer = equalizer::Settings::load();
         autopilot::configure(autopilot.clone(), &commands);
+        equalizer::configure(equalizer.clone());
+        let hotkeys = hotkeys::Config::load();
+        hotkeys::configure(hotkeys.clone(), &commands);
         let library = Library::load();
         let _ = commands.send(Command::Block(library.blocked.clone()));
         let route = if search.is_empty() {
@@ -280,7 +301,14 @@ impl App {
             forward: Vec::new(),
             pages,
             autopilot,
+            equalizer,
+            hotkeys,
+            choosing_key: None,
+            equalizer_open: false,
+            equalizer_changed: false,
             open_programs: None,
+            folders: local::folders(),
+            adding: 0,
             playlists: start.playlists.clone(),
             start,
             offline: false,
@@ -293,7 +321,7 @@ impl App {
             home_since: None,
             dialog: None,
             details: None,
-            tracks: HashMap::new(),
+            tracks: own_tracks().collect(),
             requested: HashSet::new(),
             fonts: Fonts::default(),
             filter: Filter::default(),
@@ -416,6 +444,10 @@ impl App {
                     }
                 }
                 Event::Liked(ids) => self.library.liked.loaded(ids.iter()),
+                Event::LikedByKey(id) => {
+                    self.library.liked.set(&id, true);
+                    self.update_liked_page(false);
+                }
                 Event::Followed(ids) => self.library.followed.loaded(ids.iter()),
                 Event::FollowFailed(id, on, message) => {
                     self.library.followed.undo(&id, on);
@@ -436,6 +468,22 @@ impl App {
                     }
                 }
                 Event::Go(route) => self.leave_full_and_go(ctx, route),
+                Event::AddingFiles => {
+                    self.adding += 1;
+                    self.notify("Adding your files …".into());
+                    self.show_files_again();
+                }
+                Event::FilesAdded(added, list) => {
+                    self.adding = self.adding.saturating_sub(1);
+                    self.files_changed(ctx);
+                    self.files_added(ctx, added, list);
+                }
+                Event::FilesChanged => self.files_changed(ctx),
+                Event::FilesFailed(message) => {
+                    self.adding = self.adding.saturating_sub(1);
+                    self.show_files_again();
+                    self.show_message(message);
+                }
                 Event::Sound(sound) => self.setup.update(sound),
                 Event::Update(state) => self.update_changed(state),
                 Event::Volume(volume) => {
@@ -461,6 +509,8 @@ impl App {
             ctx,
             self.recent.cards.iter().map(|card| card.title.as_str()),
         );
+        self.fonts
+            .cover(ctx, self.tracks.values().flat_map(|track| track.texts()));
         if let Some(playlists) = &self.start.playlists {
             self.fonts
                 .cover(ctx, playlists.iter().map(|card| card.title.as_str()));
@@ -553,6 +603,11 @@ impl App {
             self.pages.insert(self.route.clone(), Ok(Rc::new(page)));
             return;
         }
+        if self.route == Route::Local {
+            self.pages
+                .insert(Route::Local, Ok(Rc::new(self.local_page())));
+            return;
+        }
         if self.route == Route::Liked {
             self.update_liked_page(true);
         }
@@ -564,6 +619,114 @@ impl App {
             }
             self.pages.remove(&self.route);
             self.send(Command::Open(self.route.clone()));
+        }
+    }
+
+    // ---------- Eigene Dateien ----------
+
+    fn local_page(&self) -> Page {
+        let tracks = local::all();
+        let mut page = Page::new(Route::Local, "On this PC", "Local files");
+        page.subtitle = if self.adding > 0 {
+            "Adding your files …".into()
+        } else if tracks.is_empty() {
+            "Drop music files or folders into this window.".into()
+        } else {
+            let total = tracks.iter().map(|t| u64::from(t.duration_ms)).sum();
+            let time = history::format_duration(total);
+            format!("{} · {time}", plural_titles(tracks.len()))
+        };
+        page.tracks = Arc::new(tracks.iter().map(|track| track.id.clone()).collect());
+        page
+    }
+
+    /// Baut die Seite neu auf, falls sie offen ist. Suche und Sortierung bleiben.
+    fn show_files_again(&mut self) {
+        self.pages.remove(&Route::Local);
+        if self.route == Route::Local {
+            self.pages
+                .insert(Route::Local, Ok(Rc::new(self.local_page())));
+        }
+    }
+
+    fn files_changed(&mut self, ctx: &egui::Context) {
+        self.tracks.retain(|id, _| !local::is_local(id));
+        self.requested.retain(|id| !local::is_local(id));
+        for (id, track) in own_tracks() {
+            self.fonts.cover(ctx, track.texts());
+            self.tracks.insert(id, track);
+        }
+        self.folders = local::folders();
+        self.show_files_again();
+    }
+
+    fn files_added(&mut self, ctx: &egui::Context, added: local::Added, list: Option<String>) {
+        let local::Added { ids, new, broken } = added;
+        let unread = match broken {
+            0 => String::new(),
+            _ => format!(" {} couldn't be read.", plural(broken, "file")),
+        };
+        if ids.is_empty() {
+            let message = if broken > 0 {
+                format!("Nothing added.{unread}")
+            } else {
+                "No music files found there.".into()
+            };
+            return self.show_message(message);
+        }
+        if let Some(list) = list.filter(|id| self.library.list(id).is_some()) {
+            self.add_to_list(ctx, &list, ids);
+        } else {
+            self.notify(if new == 0 {
+                format!("You already have these in your local files.{unread}")
+            } else {
+                format!("Added {} to your local files.{unread}", plural_titles(new))
+            });
+            if !matches!(self.route, Route::Local | Route::Settings) {
+                self.leave_full_and_go(ctx, Route::Local);
+            }
+        }
+    }
+
+    /// Nimmt eine Datei oder einen ganzen Ordner wieder heraus. Auf dem PC bleibt alles da.
+    fn files_removed(&mut self, ctx: &egui::Context, result: Result<(), String>) {
+        if let Err(message) = result {
+            return self.show_message(message);
+        }
+        let before: usize = self.library.lists.iter().map(|l| l.tracks.len()).sum();
+        for list in &mut self.library.lists {
+            let is_there = |id: &String| !local::is_local(id) || local::track(id).is_some();
+            list.tracks.retain(is_there);
+        }
+        let after: usize = self.library.lists.iter().map(|l| l.tracks.len()).sum();
+        self.files_changed(ctx);
+        if before != after {
+            self.library_changed(ctx);
+        }
+        self.notify("Removed from Rustify. Your files are still on your PC.".into());
+    }
+
+    /// Dateien aus dem Explorer: Solange sie über dem Fenster schweben, steht da, wohin sie
+    /// kommen. Auf der Seite einer eigenen Liste landen sie gleich dort.
+    fn drop_files(&mut self, ctx: &egui::Context) {
+        let list = match &self.route {
+            Route::Own(id) if !self.full && self.mini.is_none() => self.library.list(id),
+            _ => None,
+        };
+        let (hovering, dropped) = ctx.input(|i| {
+            let dropped = i.raw.dropped_files.iter();
+            let paths: Vec<PathBuf> = dropped.filter_map(|file| file.path.clone()).collect();
+            (!i.raw.hovered_files.is_empty(), paths)
+        });
+        if !dropped.is_empty() {
+            let list = list.map(|list| list.id.clone());
+            self.send(Command::AddFiles {
+                paths: dropped,
+                list,
+            });
+        } else if hovering {
+            let to = list.map_or("your local files".into(), |l| format!("“{}”", l.name));
+            ui::drop_hint(ctx, &format!("Drop to add to {to}"));
         }
     }
 
@@ -797,6 +960,10 @@ impl App {
             self.lyrics = LyricsView::loading(track.id.clone());
             self.send(Command::NeedLyrics(track.id.clone()));
         }
+        if local::is_local(&track.id) {
+            self.artist = None;
+            return;
+        }
         if let Some(artist) = track.artists.first()
             && self.artist.as_ref().is_none_or(|(id, _)| *id != artist.id)
         {
@@ -950,6 +1117,13 @@ impl App {
     // ---------- Zeichnen ----------
 
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if self.choosing_key.is_some() {
+            // Die Tasten gehören gerade der Einstellungsseite, solange sie offen ist.
+            if self.route == Route::Settings && !self.full && self.mini.is_none() {
+                return;
+            }
+            self.stop_choosing_key();
+        }
         // Leertaste = Pause/Weiter (außer beim Tippen)
         if self.player.track.is_some()
             && !ctx.wants_keyboard_input()
@@ -967,12 +1141,15 @@ impl App {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L))
             && let Some(track) = &self.player.track
             && self.library.liked.is_known()
+            && !local::is_local(&track.id)
         {
             let on = !self.library.liked.has(&track.id);
             actions.push(Action::Like(track.id.clone(), on));
         }
-        let leave =
-            self.full && self.details.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let leave = self.full
+            && self.details.is_none()
+            && !self.equalizer_open
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if big && (leave || ctx.input(|i| i.key_pressed(egui::Key::F11))) {
             actions.push(Action::ToggleFull);
         }
@@ -1361,6 +1538,17 @@ impl App {
                 self.toggle_mini(ctx);
             }
             Action::ToggleFull => self.toggle_full(ctx),
+            Action::PickFiles { folders, list } => {
+                let commands = self.commands.clone();
+                desktop::pick_music(folders, move |paths| {
+                    let _ = commands.send(Command::AddFiles { paths, list });
+                });
+            }
+            Action::ShowFile(id) => match local::path(&id) {
+                Some(path) if path.exists() => desktop::show_in_folder(&path),
+                _ => self.show_message("The file isn't there anymore.".into()),
+            },
+            Action::RemoveFile(id) => self.files_removed(ctx, local::remove(&id)),
             Action::Follow(artist, on) => {
                 self.library.followed.set(&artist.id, on);
                 self.pages.remove(&Route::Artists);
@@ -1389,6 +1577,7 @@ impl App {
                 self.notify("Got it. You'll see less like this.".into());
                 self.send(Command::Dismiss(id));
             }
+            Action::Equalizer => self.equalizer_open = true,
             Action::Details(track) => {
                 self.send(Command::NeedDetails(track.id.clone()));
                 self.details = Some(Details::new(track));
@@ -1456,7 +1645,16 @@ impl App {
                         .map(|list| list.tracks.clone())
                         .unwrap_or_default()
                 };
+                let files = || local::all().iter().map(|t| t.id.clone()).collect();
                 let command = match command {
+                    Command::PlayRoute(Route::Local) => Command::Play {
+                        tracks: files(),
+                        start: None,
+                    },
+                    Command::EnqueueRoute(Route::Local) => Command::Enqueue {
+                        tracks: files(),
+                        next: false,
+                    },
                     Command::PlayRoute(Route::Own(id)) => Command::Play {
                         tracks: titles(&id),
                         start: None,
@@ -1481,17 +1679,19 @@ impl App {
                     },
                     command => command,
                 };
+                // Eigene Dateien gehen auch ohne den Player von Spotify.
+                let needs_soloist = match &command {
+                    Command::Play { tracks, start } => worker::needs_soloist(tracks, *start),
+                    Command::Enqueue { tracks, .. } => worker::needs_soloist(tracks, None),
+                    Command::PlayRoute(_) | Command::EnqueueRoute(_) => true,
+                    _ => false,
+                };
                 match command {
                     Command::Login => {
                         self.login = Login::Waiting;
                         self.error = None;
                     }
-                    Command::Play { .. }
-                    | Command::PlayRoute(_)
-                    | Command::Enqueue { .. }
-                    | Command::EnqueueRoute(_)
-                        if self.setup.sound.status != Status::Ready =>
-                    {
+                    _ if needs_soloist && self.setup.sound.status != Status::Ready => {
                         self.setup.open = true;
                         return;
                     }
@@ -1549,6 +1749,12 @@ impl App {
             .find(|card| card.route == route)
             .cloned()
     }
+}
+
+/// Alle eigenen Dateien, wie das Fenster sich Titel merkt
+fn own_tracks() -> impl Iterator<Item = (String, Arc<Track>)> {
+    let tracks = local::all().into_iter();
+    tracks.map(|track| (track.id.clone(), track))
 }
 
 /// Kleiner darf das Fenster nicht werden. Auf kleinen Bildschirmen muss es trotzdem passen.
@@ -1647,7 +1853,11 @@ impl eframe::App for App {
             {
                 self.details = None;
             }
+            if self.equalizer_open {
+                self.equalizer_window(ctx);
+            }
             self.search_while_typing(ctx);
+            self.drop_files(ctx);
             self.show_error(ctx);
             self.save_volume_later(ctx);
         }

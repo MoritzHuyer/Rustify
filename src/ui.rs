@@ -21,6 +21,7 @@ use crate::{
     history,
     icons::Icon,
     library::{Library, OwnList},
+    local,
     model::{
         Card, Mix, Named, Page, Period, PlayerState, Repeat, Route, Sleep, Track, plural_titles,
     },
@@ -104,8 +105,19 @@ pub enum Action {
     ToggleMini,
     /// Fenster mit allem Wissenswerten zu einem Titel
     Details(Arc<Track>),
+    /// Fenster mit den Klangreglern
+    Equalizer,
     /// Vollbild mit großem Cover und Songtext
     ToggleFull,
+    /// Eigene Dateien aussuchen (`folders`: ganze Ordner), auf Wunsch für eine eigene Liste
+    PickFiles {
+        folders: bool,
+        list: Option<String>,
+    },
+    /// Eigene Datei im Explorer zeigen
+    ShowFile(String),
+    /// Eigene Datei aus Rustify nehmen (sie bleibt auf dem PC)
+    RemoveFile(String),
     /// Eigene Listen (Nummer der Liste, Titelnummern)
     NewList(Vec<String>),
     SaveAsList(Arc<Vec<String>>),
@@ -184,8 +196,11 @@ impl View<'_> {
             if end - x < 24.0 {
                 break;
             }
-            let route = Route::Artist(artist.id.clone());
             let text = weak(&artist.name, size);
+            let Some(route) = artist_route(artist) else {
+                x = draw_text(ui, pos2(x, left_top.y), end - x, text).right();
+                continue;
+            };
             x = self
                 .link(
                     ui,
@@ -477,7 +492,7 @@ impl View<'_> {
         let size = vec2(ui.available_width(), 148.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let color = match &card.route {
-            Route::Liked => accent_dark(),
+            Route::Liked | Route::Local => accent_dark(),
             Route::Mix(mix) => brand::mix_colors(*mix).0,
             _ => self
                 .covers
@@ -554,6 +569,7 @@ impl View<'_> {
     fn picture(&mut self, ui: &Ui, rect: Rect, card: &Card) {
         match &card.route {
             Route::Liked => heart_art(ui, rect),
+            Route::Local => folder_art(ui, rect),
             Route::Mix(mix) => brand::mix_art(ui.painter(), rect, *mix),
             _ => self
                 .covers
@@ -564,7 +580,7 @@ impl View<'_> {
     fn page_color(&self, page: &Page) -> Color32 {
         let first = page.tracks.first().and_then(|id| self.tracks.get(id));
         let color = match &page.route {
-            Route::Liked => Some(accent_dark()),
+            Route::Liked | Route::Local => Some(accent_dark()),
             Route::Mix(mix) => Some(brand::mix_colors(*mix).0),
             _ => self
                 .covers
@@ -589,6 +605,8 @@ impl View<'_> {
         let cover = Rect::from_min_size(rect.min, Vec2::splat(172.0));
         if page.route == Route::Liked {
             heart_art(ui, cover);
+        } else if page.route == Route::Local {
+            folder_art(ui, cover);
         } else if let Route::Mix(mix) = page.route {
             brand::mix_art(ui.painter(), cover, mix);
         } else {
@@ -650,6 +668,15 @@ impl View<'_> {
             Route::Own(id) => {
                 buttons.push(("Rename", Action::RenameList(id.clone())));
                 buttons.push(("Delete", Action::DeleteList(id.clone())));
+                let list = Some(id.clone());
+                let folders = false;
+                buttons.push(("Add files", Action::PickFiles { folders, list }));
+            }
+            Route::Local => {
+                for (label, folders) in [("Add files", false), ("Add folder", true)] {
+                    let list = None;
+                    buttons.push((label, Action::PickFiles { folders, list }));
+                }
             }
             Route::Mix(_) | Route::Playlist(_) if !page.tracks.is_empty() => {
                 if page.route == Route::Mix(Mix::Discover) {
@@ -947,6 +974,10 @@ impl View<'_> {
             let note = page.notes.get(&track.id).map_or("", String::as_str);
             let top = pos2(title_end, rect.top() + 18.0);
             draw_text(ui, top, right - title_end - 26.0, weak(note, 13.0));
+        } else if has_column && track.album.id.is_empty() {
+            let top = pos2(title_end, rect.top() + 18.0);
+            let width = right - title_end - 10.0;
+            draw_text(ui, top, width, weak(&track.album.name, 13.0));
         } else if has_column {
             self.link(
                 ui,
@@ -1021,7 +1052,8 @@ impl View<'_> {
         color: Color32,
     ) {
         let liked = &self.library.liked;
-        if !liked.is_known() {
+        // Lieblingssongs sind bei Spotify, dort gibt es eigene Dateien nicht.
+        if !liked.is_known() || local::is_local(track) {
             return;
         }
         let on = liked.has(track);
@@ -1103,7 +1135,7 @@ impl View<'_> {
                 accent(),
             );
             let id = ui.id().with("laeuft");
-            let route = Route::Album(track.album.id.clone());
+            let route = home_of(track);
             let top = rect.center().y - 20.0;
             self.link(
                 ui,
@@ -1294,10 +1326,11 @@ impl View<'_> {
 }
 
 /// Die festen Seiten in der Seitenleiste
-fn places() -> [(Icon, &'static str, Route); 6] {
+fn places() -> [(Icon, &'static str, Route); 7] {
     [
         (Icon::Home, "Home", Route::Home),
         (Icon::Heart, "Liked Songs", Route::Liked),
+        (Icon::Folder, "Local files", Route::Local),
         (Icon::Compass, "Discover", Route::Mix(Mix::Discover)),
         (Icon::Person, "Artists", Route::Artists),
         (Icon::Record, "New releases", Route::News),
@@ -1373,6 +1406,50 @@ fn heart_art(ui: &Ui, rect: Rect) {
     ui.painter().rect_filled(rect, 4.0, accent_dark());
     let size = rect.height() * 0.5;
     Icon::Heart.paint(ui.painter(), rect.center(), size, accent());
+}
+
+/// Verdunkelt das Fenster, solange Dateien darüber schweben.
+pub fn drop_hint(ctx: &egui::Context, text: &str) {
+    let area = ctx.screen_rect();
+    let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("reinziehen"));
+    let painter = ctx.layer_painter(layer);
+    painter.rect_filled(area, 0.0, Color32::from_black_alpha(225));
+    let frame = area.shrink(18.0);
+    let line = (2.0, accent());
+    painter.rect_stroke(frame, 12.0, line, egui::StrokeKind::Inside);
+    let center = area.center();
+    Icon::Folder.paint(&painter, center - vec2(0.0, 34.0), 58.0, accent());
+    let font = FontId::proportional(21.0);
+    let place = center + vec2(0.0, 28.0);
+    painter.text(place, Align2::CENTER_CENTER, text, font, TEXT);
+}
+
+/// Titelbild der eigenen Dateien
+fn folder_art(ui: &Ui, rect: Rect) {
+    ui.painter().rect_filled(rect, 4.0, accent_dark());
+    let size = rect.height() * 0.5;
+    Icon::Folder.paint(ui.painter(), rect.center(), size, accent());
+}
+
+/// Wohin ein Künstlername führt. Von eigenen Dateien ist nur der Name bekannt, damit wird
+/// bei Spotify gesucht.
+pub fn artist_route(artist: &Named) -> Option<Route> {
+    if !artist.id.is_empty() {
+        Some(Route::Artist(artist.id.clone()))
+    } else if artist.name == local::UNKNOWN_ARTIST {
+        None
+    } else {
+        Some(Route::Search(artist.name.clone()))
+    }
+}
+
+/// Die Seite, von der ein Titel kommt
+pub fn home_of(track: &Track) -> Route {
+    if local::is_local(&track.id) {
+        Route::Local
+    } else {
+        Route::Album(track.album.id.clone())
+    }
 }
 
 /// Der wichtigste Knopf einer Seite, in der gewählten Farbe
@@ -1542,7 +1619,7 @@ pub fn icon_button(
 }
 
 /// Mausrad über dieser Fläche: 5 % je Raste, mit dem Touchpad entsprechend feiner
-fn scrolled(ui: &Ui, area: Rect) -> Option<f32> {
+pub fn scrolled(ui: &Ui, area: Rect) -> Option<f32> {
     if !ui.rect_contains_pointer(area) {
         return None;
     }

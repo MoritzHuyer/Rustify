@@ -7,7 +7,7 @@ use std::{
     mem::ManuallyDrop,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread::Thread,
@@ -15,6 +15,7 @@ use std::{
 };
 
 use windows::Win32::{
+    Foundation::HANDLE,
     Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
         AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
@@ -46,6 +47,8 @@ const IDLE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(20);
 
 static PROCESS: AtomicU32 = AtomicU32::new(0);
+static OWN: AtomicBool = AtomicBool::new(false);
+static FILES: AtomicBool = AtomicBool::new(false);
 static LEVELS: [AtomicU32; COUNT] = [const { AtomicU32::new(0) }; COUNT];
 static WANTED: Mutex<Option<Instant>> = Mutex::new(None);
 static WORKING: AtomicU32 = AtomicU32::new(0);
@@ -57,6 +60,24 @@ pub fn set_process(id: u32) {
     #[cfg(debug_assertions)]
     let id = std::env::var("RUSTIFY_LISTEN").map_or(id, |other| other.parse().unwrap_or(id));
     PROCESS.store(id, Ordering::Relaxed);
+}
+
+/// Mit Equalizer kommt der Ton von Rustify selbst.
+pub fn follow_own_sound(own: bool) {
+    OWN.store(own, Ordering::Relaxed);
+}
+
+/// Eigene Dateien spielt Rustify selbst ab.
+pub fn follow_own_files(own: bool) {
+    FILES.store(own, Ordering::Relaxed);
+}
+
+fn source() -> u32 {
+    if OWN.load(Ordering::Relaxed) || FILES.load(Ordering::Relaxed) {
+        std::process::id()
+    } else {
+        PROCESS.load(Ordering::Relaxed)
+    }
 }
 
 /// Die Lautstärken von tief bis hoch (0 bis 1). `None`: Mithören geht gerade nicht.
@@ -85,7 +106,7 @@ fn listen() {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     loop {
-        while !is_wanted() || PROCESS.load(Ordering::Relaxed) == 0 {
+        while !is_wanted() || source() == 0 {
             // Wird von `levels` geweckt. Ohne Soloist ab und zu nachsehen.
             if is_wanted() {
                 std::thread::sleep(Duration::from_millis(500));
@@ -93,7 +114,7 @@ fn listen() {
                 std::thread::park();
             }
         }
-        let process = PROCESS.load(Ordering::Relaxed);
+        let process = source();
         let result = follow(process);
         WORKING.store(0, Ordering::Relaxed);
         if let Err(error) = result {
@@ -110,7 +131,7 @@ fn follow(process: u32) -> windows_core::Result<()> {
     unsafe {
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
-        while is_wanted() && PROCESS.load(Ordering::Relaxed) == process {
+        while is_wanted() && source() == process {
             std::thread::sleep(STEP);
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
@@ -133,6 +154,27 @@ fn follow(process: u32) -> windows_core::Result<()> {
 
 /// Öffnet den Ton eines einzelnen Programms (samt dem, was es selbst startet).
 fn open(process: u32) -> windows_core::Result<IAudioClient> {
+    // Mehr Höhen braucht die Anzeige nicht, und weniger Werte kosten weniger.
+    let format = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: 1,
+        nSamplesPerSec: RATE,
+        nAvgBytesPerSec: RATE * 2,
+        nBlockAlign: 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    capture(process, &format, AUDCLNT_STREAMFLAGS_LOOPBACK, None)
+}
+
+/// Öffnet den Ton eines einzelnen Programms im gewünschten Format. Mit `ready` meldet sich
+/// Windows, sobald neuer Ton da ist.
+pub fn capture(
+    process: u32,
+    format: &WAVEFORMATEX,
+    flags: u32,
+    ready: Option<HANDLE>,
+) -> windows_core::Result<IAudioClient> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -154,15 +196,6 @@ fn open(process: u32) -> windows_core::Result<IAudioClient> {
     }
     let (done, wait) = mpsc::channel();
     let handler: IActivateAudioInterfaceCompletionHandler = Ready(done).into();
-    let format = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM as u16,
-        nChannels: 1,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 2,
-        nBlockAlign: 2,
-        wBitsPerSample: 16,
-        cbSize: 0,
-    };
     unsafe {
         let operation = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -177,14 +210,10 @@ fn open(process: u32) -> windows_core::Result<IAudioClient> {
         result.ok()?;
         let client: IAudioClient = client.ok_or_else(windows_core::Error::empty)?.cast()?;
         // Platz für 200 ms, in Einheiten von 100 Nanosekunden
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            2_000_000,
-            0,
-            &format,
-            None,
-        )?;
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, format, None)?;
+        if let Some(ready) = ready {
+            client.SetEventHandle(ready)?;
+        }
         Ok(client)
     }
 }
@@ -336,6 +365,81 @@ mod tests {
             bands.step();
         }
         assert!(bands.shown[3] < 0.01);
+    }
+
+    /// Kommt der Ton vor oder nach dem Lautstärkemixer an? RUSTIFY_LISTEN: Nummer
+    #[test]
+    #[ignore]
+    fn listens_to_quiet_programs() {
+        use windows::Win32::Media::Audio::*;
+        use windows::Win32::System::Com::*;
+        let id: u32 = std::env::var("RUSTIFY_LISTEN").unwrap().parse().unwrap();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).unwrap();
+            let sessions = manager.GetSessionEnumerator().unwrap();
+            let session = (0..sessions.GetCount().unwrap())
+                .map(|i| {
+                    sessions
+                        .GetSession(i)
+                        .unwrap()
+                        .cast::<IAudioSessionControl2>()
+                        .unwrap()
+                })
+                .find(|s| s.GetProcessId().unwrap_or(0) == id)
+                .unwrap();
+            let volume: ISimpleAudioVolume = session.cast().unwrap();
+            let format = WAVEFORMATEX {
+                wFormatTag: 3,
+                nChannels: 2,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 48_000 * 8,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+            for (level, mute) in [
+                (1.0, false),
+                (0.1, false),
+                (0.001, false),
+                (0.0, false),
+                (1.0, true),
+                (1.0, false),
+            ] {
+                volume.SetMasterVolume(level, std::ptr::null()).unwrap();
+                volume.SetMute(mute, std::ptr::null()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                let client = capture(id, &format, AUDCLNT_STREAMFLAGS_LOOPBACK, None).unwrap();
+                let source: IAudioCaptureClient = client.GetService().unwrap();
+                client.Start().unwrap();
+                let (mut peak, mut sum, mut count) = (0.0f32, 0.0f64, 0u32);
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    while source.GetNextPacketSize().unwrap() > 0 {
+                        let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+                        source
+                            .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+                            .unwrap();
+                        let samples =
+                            std::slice::from_raw_parts(data.cast::<f32>(), frames as usize * 2);
+                        for value in samples {
+                            peak = peak.max(value.abs());
+                            sum += f64::from(value * value);
+                            count += 1;
+                        }
+                        source.ReleaseBuffer(frames).unwrap();
+                    }
+                }
+                client.Stop().unwrap();
+                println!(
+                    "Regler {level} stumm {mute}: Spitze {peak:.7} Werte {count} Kraft {:.8}",
+                    (sum / f64::from(count)).sqrt()
+                );
+            }
+        }
     }
 
     /// Echter Versuch: `cargo test listens_to -- --ignored`. Horcht 2 Sekunden auf das

@@ -10,9 +10,13 @@ use eframe::egui::{self, Align, Color32, Rect, Sense, Ui, Vec2, pos2, vec2};
 use crate::{
     brand,
     icons::Icon,
+    local,
     model::{Lyrics, Mix, Route, Sleep, Track},
     song::wake_for_next_line,
-    ui::{Action, HOVER, TEXT, View, WEAK, accent, draw_text, icon_button, slider, strong, weak},
+    ui::{
+        Action, HOVER, TEXT, View, WEAK, accent, artist_route, draw_text, icon_button, slider,
+        strong, weak,
+    },
     worker::Command,
 };
 
@@ -333,11 +337,12 @@ impl View<'_> {
                 next: false,
             });
         }
-        if ui.button("Go to song radio").clicked() {
+        let is_local = local::is_local(&track.id);
+        if !is_local && ui.button("Go to song radio").clicked() {
             self.run(Command::Radio(track.id.clone()));
         }
         let liked = &self.library.liked;
-        if liked.is_known() {
+        if liked.is_known() && !is_local {
             let (on, label) = if liked.has(&track.id) {
                 (false, "Remove from Liked Songs")
             } else {
@@ -369,6 +374,9 @@ impl View<'_> {
                 .push(Action::RemoveFromList(list.clone(), track.id.clone()));
         }
         ui.separator();
+        if is_local {
+            return self.file_menu(ui, track, route);
+        }
         for artist in &track.artists {
             if ui.button(format!("Go to {}", artist.name)).clicked() {
                 self.go(Route::Artist(artist.id.clone()));
@@ -384,15 +392,8 @@ impl View<'_> {
         if *route == Route::Mix(Mix::Discover) && ui.button("Not for me").clicked() {
             self.actions.push(Action::Dismiss(track.id.clone()));
         }
+        self.block_button(ui, track);
         let blocked = &self.library.blocked;
-        let label = if blocked.has_track(&track.id) {
-            "Unblock song"
-        } else {
-            "Never play this song"
-        };
-        if ui.button(label).clicked() {
-            self.actions.push(Action::BlockTrack(track.id.clone()));
-        }
         for artist in &track.artists {
             let word = if blocked.has_artist(&artist.id) {
                 "Unblock"
@@ -407,6 +408,41 @@ impl View<'_> {
         if ui.button("Copy link").clicked() {
             ui.ctx()
                 .copy_text(format!("https://open.spotify.com/track/{}", track.id));
+        }
+    }
+
+    fn block_button(&mut self, ui: &mut Ui, track: &Track) {
+        let label = if self.library.blocked.has_track(&track.id) {
+            "Unblock song"
+        } else {
+            "Never play this song"
+        };
+        if ui.button(label).clicked() {
+            self.actions.push(Action::BlockTrack(track.id.clone()));
+        }
+    }
+
+    /// Der untere Teil des Menüs bei eigenen Dateien
+    fn file_menu(&mut self, ui: &mut Ui, track: &Track, route: &Route) {
+        for artist in &track.artists {
+            if let Some(search) = artist_route(artist)
+                && ui.button(format!("Search for {}", artist.name)).clicked()
+            {
+                self.go(search);
+            }
+        }
+        if ui.button("Show in folder").clicked() {
+            self.actions.push(Action::ShowFile(track.id.clone()));
+        }
+        ui.separator();
+        self.block_button(ui, track);
+        if *route == Route::Local
+            && ui
+                .button("Remove from Rustify")
+                .on_hover_text("The file stays on your PC")
+                .clicked()
+        {
+            self.actions.push(Action::RemoveFile(track.id.clone()));
         }
     }
 
@@ -426,6 +462,9 @@ impl View<'_> {
             self.actions.push(Action::ToggleMini);
         }
         ui.separator();
+        if ui.button("Equalizer").clicked() {
+            self.actions.push(Action::Equalizer);
+        }
         ui.menu_button("Sleep timer", |ui| self.sleep_menu(ui));
         if let Some(track) = &self.player.track
             && ui.button("Song details").clicked()

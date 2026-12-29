@@ -1,7 +1,7 @@
 //! Nur in der Testversion: bedient Rustify über eine Textdatei (Umgebungsvariable RUSTIFY_SCRIPT).
 //! So lassen sich alle Seiten prüfen, ohne die echte Maus zu benutzen. Eine Zeile pro Schritt:
 //! `wait ms`, `move x y`, `click x y`, `rclick x y`, `wheel n`, `type text`, `key Name`,
-//! `shot datei.png`, `quit`
+//! `hover datei`, `drop datei` (wie aus dem Explorer), `shot datei.png`, `quit`
 
 use std::{
     collections::VecDeque,
@@ -16,6 +16,8 @@ pub struct Script {
     wait_until: Option<Instant>,
     pointer: egui::Pos2,
     release: Option<PointerButton>,
+    /// Schwebt über dem Fenster
+    hovering: Vec<egui::HoveredFile>,
 }
 
 impl Script {
@@ -52,6 +54,7 @@ impl Script {
         if self.steps.is_empty() && self.release.is_none() {
             return;
         }
+        input.hovered_files.extend(self.hovering.iter().cloned());
         // Die echte Maus soll den Ablauf nicht stören.
         input.events.retain(|event| {
             !matches!(
@@ -78,6 +81,17 @@ impl Script {
         let numbers: Vec<f32> = rest.split(' ').filter_map(|n| n.parse().ok()).collect();
         match (name, numbers.as_slice()) {
             ("wait", [ms]) => self.wait(*ms as u64),
+            ("hover", _) => self.hovering.push(egui::HoveredFile {
+                path: Some(rest.into()),
+                ..Default::default()
+            }),
+            ("drop", _) => {
+                self.hovering.clear();
+                input.dropped_files.push(egui::DroppedFile {
+                    path: Some(rest.into()),
+                    ..Default::default()
+                });
+            }
             ("move", [x, y]) => self.point(input, *x, *y),
             ("click" | "rclick", [x, y]) => {
                 self.point(input, *x, *y);
@@ -101,14 +115,23 @@ impl Script {
             }),
             ("type", _) => input.events.push(Event::Text(rest.into())),
             ("key", _) => {
-                if let Some(key) = egui::Key::from_name(rest) {
+                // Auch mit gehaltenen Tasten: `key Ctrl+Alt+Right`
+                let (held, name) = rest.rsplit_once('+').unwrap_or(("", rest));
+                let modifiers = egui::Modifiers {
+                    alt: held.contains("Alt"),
+                    ctrl: held.contains("Ctrl"),
+                    shift: held.contains("Shift"),
+                    mac_cmd: false,
+                    command: held.contains("Ctrl"),
+                };
+                if let Some(key) = egui::Key::from_name(name) {
                     for pressed in [true, false] {
                         input.events.push(Event::Key {
                             key,
                             physical_key: None,
                             pressed,
                             repeat: false,
-                            modifiers: Default::default(),
+                            modifiers,
                         });
                     }
                 }

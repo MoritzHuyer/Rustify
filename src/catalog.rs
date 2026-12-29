@@ -28,6 +28,7 @@ use crate::{
     discover::Discovery,
     history,
     library::Blocked,
+    local,
     model::{
         ArtistInfo, Card, Lyrics, Mix, Named, Page, Period, Route, Section, SongDetails, Track,
         plural, plural_titles,
@@ -79,7 +80,7 @@ impl Catalog {
             Route::Stats(period) => self.stats(period).await,
             Route::Mix(Mix::Discover) => self.discover(false).await,
             Route::Mix(mix) => self.mix(mix).await,
-            Route::Own(_) | Route::Blocked | Route::Settings => {
+            Route::Own(_) | Route::Local | Route::Blocked | Route::Settings => {
                 Err("This page only exists in the window.".into())
             }
             Route::Artist(id) => self.artist(route, &id).await,
@@ -104,7 +105,8 @@ impl Catalog {
         for (id, track) in loaded {
             cache.insert(id.clone(), Arc::new(convert_track(id, &track)));
         }
-        Ok(ids.iter().filter_map(|id| cache.get(id).cloned()).collect())
+        let known = |id: &String| cache.get(id).cloned().or_else(|| local::track(id));
+        Ok(ids.iter().filter_map(known).collect())
     }
 
     pub fn known_track(&self, id: &str) -> Option<Arc<Track>> {
@@ -114,14 +116,16 @@ impl Catalog {
     /// Titel, deren Infos schon da sind, und die Nummern der übrigen.
     pub fn known_tracks(&self, ids: &[String]) -> (Vec<Arc<Track>>, Vec<String>) {
         let cache = self.tracks.lock().unwrap();
-        let known = ids.iter().filter_map(|id| cache.get(id).cloned()).collect();
-        (
-            known,
-            ids.iter()
-                .filter(|id| !cache.contains_key(*id))
-                .cloned()
-                .collect(),
-        )
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
+        for id in ids {
+            match cache.get(id).cloned().or_else(|| local::track(id)) {
+                Some(track) => known.push(track),
+                // Eigene Dateien kennt Spotify nicht, da lohnt das Nachfragen nicht.
+                None if local::is_local(id) => {}
+                None => unknown.push(id.clone()),
+            }
+        }
+        (known, unknown)
     }
 
     /// Alle eigenen Playlists für die Seitenleiste.
@@ -387,6 +391,7 @@ impl Catalog {
                 let mut own = played(&plays, mix);
                 own.truncate(MIX / 2);
                 let mut seeds = own.clone();
+                seeds.retain(|id| !local::is_local(id));
                 random.shuffle(&mut seeds);
                 seeds.truncate(3);
                 let mut lists = self.similar_lists(seeds).await;
@@ -527,7 +532,8 @@ impl Catalog {
 
         let mut counts: HashMap<&Named, usize> = HashMap::new();
         for track in &tracks {
-            if let Some(artist) = track.artists.first() {
+            // Künstler von eigenen Dateien haben bei Spotify keine Seite.
+            if let Some(artist) = track.artists.first().filter(|a| !a.id.is_empty()) {
                 let count = top
                     .iter()
                     .find(|(id, _)| *id == track.id)

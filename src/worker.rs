@@ -5,6 +5,7 @@
 use std::{
     collections::HashSet,
     io::Write,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,8 +27,10 @@ use tokio::sync::{
 use crate::{
     autopilot, cache,
     catalog::Catalog,
-    history,
+    history, hotkeys,
     library::{self, Blocked},
+    local,
+    local_player::{self, Order, Report},
     model::{
         ArtistInfo, Card, Lyrics, Mix, Named, Page, PlayerState, Route, Sleep, SongDetails, Track,
     },
@@ -102,6 +105,12 @@ pub enum Command {
     Previous,
     Seek(u32),
     Volume(f32),
+    /// So viele Prozent lauter oder leiser (Tasten, die überall gehen)
+    ChangeVolume(i8),
+    /// Dem laufenden Lied ein Herz geben
+    LikeCurrent,
+    /// Dieses Cover braucht die Einblendung.
+    PopupCover(String),
     ToggleShuffle,
     CycleRepeat,
     /// Der Autopilot hält die Musik an oder lässt sie weiterlaufen.
@@ -113,6 +122,13 @@ pub enum Command {
     SceneEnd,
     /// Einrichtung von Soloist (Schlüssel, Download, Neustart)
     Sound(Request),
+    /// Eigene Dateien oder Ordner aufnehmen, auf Wunsch gleich in eine eigene Liste
+    AddFiles {
+        paths: Vec<PathBuf>,
+        list: Option<String>,
+    },
+    /// In den Ordnern nach neuen Dateien sehen
+    RefreshFiles,
     /// Nach einer neuen Version suchen. `true`: auf Knopfdruck, dann werden auch Fehler gezeigt
     CheckUpdate(bool),
 }
@@ -136,12 +152,21 @@ pub enum Event {
     Details(String, Result<Box<SongDetails>, String>),
     /// Alle Titel mit Herz
     Liked(Vec<String>),
+    /// Dieses Lied hat gerade per Taste ein Herz bekommen.
+    LikedByKey(String),
     /// Das Herz ließ sich nicht ändern
     LikeFailed(String, bool, String),
     /// Alle Künstler, denen man folgt
     Followed(Vec<String>),
     FollowFailed(String, bool, String),
     Go(Route),
+    /// Eigene Dateien werden gerade gelesen.
+    AddingFiles,
+    /// Eigene Dateien sind dazugekommen, auf Wunsch für diese eigene Liste
+    FilesAdded(local::Added, Option<String>),
+    /// In den Ordnern hat sich etwas getan
+    FilesChanged,
+    FilesFailed(String),
     /// Der Autopilot spielt jetzt die Musik für dieses Programm.
     Scene(String),
     Update(update::State),
@@ -189,6 +214,7 @@ impl Ui {
     fn send(&self, event: Event) {
         if let Event::Player(player) = &event {
             let _ = self.media.send(player.clone());
+            hotkeys::tell(hotkeys::Note::Player(player.clone()));
         }
         let _ = self.tx.send(event);
         self.ctx.request_repaint();
@@ -216,6 +242,8 @@ struct Before {
 /// Erst startet Rustify in Ruhe, dann wird nach einer neuen Version gesucht.
 const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(15);
 const UPDATE_CHECK: Duration = Duration::from_secs(60 * 60);
+/// Auch die Ordner mit eigenen Dateien haben beim Start noch kurz Zeit.
+const FIRST_FILE_CHECK: Duration = Duration::from_secs(3);
 /// So viele der nächsten Titel zeigt die Warteschlange.
 const UPCOMING: usize = 100;
 /// So weit voraus wird nach gesperrten Künstlern gesucht.
@@ -231,12 +259,16 @@ struct Worker {
     http: reqwest::Client,
     image_slots: Arc<Semaphore>,
     liking: Arc<tokio::sync::Mutex<()>>,
+    /// Welche Lieder ein Herz haben, sobald es bekannt ist
+    hearts: Arc<std::sync::Mutex<Option<HashSet<String>>>>,
     /// Immer nur eine Suche nach Updates auf einmal
     updating: Arc<tokio::sync::Mutex<()>>,
     session: Option<Session>,
     catalog: Option<Catalog>,
     soloist: UnboundedSender<Request>,
     sound: Sound,
+    /// Spielt eigene Dateien ab
+    files: mpsc::Sender<Order>,
     playback: Playback,
     /// Infos zum laufenden Titel fürs Fenster
     track: Option<Arc<Track>>,
@@ -285,17 +317,22 @@ async fn run(
     tokio::task::spawn_blocking(cache::tidy_covers);
     let (logins, mut finished_logins) = unbounded_channel();
     let (soloist, mut messages) = soloist::spawn(http.clone());
+    let (reports, mut from_files) = unbounded_channel();
+    let volume = (settings::load_volume() * 100.0).round() as u8;
+    local_player::set_volume(volume);
     let mut worker = Worker {
         ui,
         commands: own_commands,
         http,
         image_slots: Arc::new(Semaphore::new(8)),
         liking: Arc::default(),
+        hearts: Arc::default(),
         updating: Arc::default(),
         session: None,
         catalog: None,
         soloist,
         sound: Sound::default(),
+        files: local_player::spawn(reports),
         playback: Playback::new(Instant::now()),
         track: None,
         listening: None,
@@ -303,7 +340,7 @@ async fn run(
         checking: HashSet::new(),
         sleep_at: None,
         scene: None,
-        volume: (settings::load_volume() * 100.0).round() as u8,
+        volume,
         logins,
         login: 0,
         logging_in: false,
@@ -320,6 +357,11 @@ async fn run(
     let mut update_check = tokio::time::interval_at(first, UPDATE_CHECK);
     update_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let refresh = worker.commands.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(FIRST_FILE_CHECK).await;
+        let _ = refresh.send(Command::RefreshFiles);
+    });
     if settings::load_login().is_some() {
         worker.restore();
         worker.sync().await;
@@ -336,6 +378,7 @@ async fn run(
                 None => break,
             },
             Some(message) = messages.recv() => worker.on_message(message).await,
+            Some(report) = from_files.recv() => worker.on_report(report).await,
             _ = sleep_until(deadline) => {
                 worker.playback.on_deadline(Instant::now());
                 worker.sync().await;
@@ -473,16 +516,18 @@ fn oauth_client(open_browser: bool) -> Result<OAuthClient, String> {
 impl Worker {
     async fn handle(&mut self, command: Command) {
         let now = Instant::now();
-        let needs_sound = matches!(
-            command,
-            Command::Play { .. }
-                | Command::Enqueue { .. }
-                | Command::Jump(..)
-                | Command::TogglePause
-                | Command::SetPaused(false)
-                | Command::Next
-                | Command::Previous
-        );
+        // Eigene Dateien gehen auch ohne Soloist.
+        let is_local = self.playback.current_id().is_some_and(local::is_local);
+        let needs_sound = match &command {
+            Command::Play { tracks, start } => needs_soloist(tracks, *start),
+            Command::Enqueue { tracks, .. } => needs_soloist(tracks, None),
+            Command::Jump(_, id) => !local::is_local(id),
+            Command::TogglePause
+            | Command::SetPaused(false)
+            | Command::Next
+            | Command::Previous => !is_local,
+            _ => false,
+        };
         if needs_sound && self.sound.status != Status::Ready {
             let message = if self.sound.status == Status::Starting {
                 "Sound is still starting. Try again in a moment."
@@ -492,17 +537,20 @@ impl Worker {
             self.ui.send(Event::Error(message.into()));
             return;
         }
-        let needs_catalog = matches!(
-            command,
-            Command::NeedTracks(_)
-                | Command::PlayRoute(_)
-                | Command::EnqueueRoute(_)
-                | Command::Radio(_)
-                | Command::NeedLyrics(_)
-                | Command::NeedArtist(_)
-                | Command::NeedDetails(_)
-                | Command::NewPicks
-        );
+        // Songtexte eigener Dateien liegen auf diesem PC.
+        let only_here = matches!(&command, Command::NeedLyrics(id) if local::is_local(id));
+        let needs_catalog = !only_here
+            && matches!(
+                command,
+                Command::NeedTracks(_)
+                    | Command::PlayRoute(_)
+                    | Command::EnqueueRoute(_)
+                    | Command::Radio(_)
+                    | Command::NeedLyrics(_)
+                    | Command::NeedArtist(_)
+                    | Command::NeedDetails(_)
+                    | Command::NewPicks
+            );
         if needs_catalog && self.catalog.is_none() {
             self.waiting.push(command);
             return;
@@ -518,6 +566,8 @@ impl Worker {
             }
             Command::Open(route) => return self.open(route),
             Command::NewPicks => return self.new_picks(),
+            Command::AddFiles { paths, list } => return self.add_files(paths, list),
+            Command::RefreshFiles => return self.refresh_files(),
             Command::CheckUpdate(by_hand) => return self.check_update(by_hand),
             Command::Dismiss(id) => self.dismiss(&id),
             Command::NeedTracks(ids) => return self.load_tracks(ids),
@@ -583,7 +633,7 @@ impl Worker {
                 }
             }
             Command::AutoPause(paused) => {
-                let ready = paused || self.sound.status == Status::Ready;
+                let ready = paused || is_local || self.sound.status == Status::Ready;
                 if ready && paused != self.playback.paused {
                     self.playback.toggle_pause(now);
                 }
@@ -597,9 +647,29 @@ impl Worker {
             Command::Volume(volume) => {
                 let volume = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
                 if volume != self.volume {
-                    self.volume = volume;
-                    self.send_to_soloist(command_with("set_volume", "volume", volume));
+                    self.set_volume(volume);
                 }
+                return;
+            }
+            Command::ChangeVolume(step) => {
+                let volume = self.volume.saturating_add_signed(step).min(100);
+                if volume != self.volume {
+                    self.set_volume(volume);
+                    // Bei verstecktem Fenster speichert es sonst niemand.
+                    settings::save_volume(f32::from(volume) / 100.0);
+                    self.ui.send(Event::Volume(f32::from(volume) / 100.0));
+                }
+                hotkeys::tell(hotkeys::Note::Volume(volume));
+                return;
+            }
+            Command::LikeCurrent => return self.like_current(),
+            Command::PopupCover(url) => {
+                let http = self.http.clone();
+                tokio::spawn(async move {
+                    if let Some(image) = download_image(&http, &url, 320).await {
+                        hotkeys::tell(hotkeys::Note::Cover(url, image));
+                    }
+                });
                 return;
             }
             Command::ToggleShuffle => {
@@ -608,6 +678,40 @@ impl Worker {
             }
             Command::CycleRepeat => self.playback.queue.cycle_repeat(),
         }
+        self.sync().await;
+    }
+
+    /// Beide Player sollen gleich laut sein.
+    fn set_volume(&mut self, volume: u8) {
+        self.volume = volume;
+        local_player::set_volume(volume);
+        self.send_to_soloist(command_with("set_volume", "volume", volume));
+    }
+
+    // ---------- Eigene Dateien ----------
+
+    fn add_files(&self, paths: Vec<PathBuf>, list: Option<String>) {
+        let ui = self.ui.clone();
+        ui.send(Event::AddingFiles);
+        tokio::task::spawn_blocking(move || {
+            ui.send(match local::add(paths) {
+                Ok(added) => Event::FilesAdded(added, list),
+                Err(message) => Event::FilesFailed(message),
+            });
+        });
+    }
+
+    fn refresh_files(&self) {
+        let ui = self.ui.clone();
+        tokio::task::spawn_blocking(move || {
+            if local::refresh() {
+                ui.send(Event::FilesChanged);
+            }
+        });
+    }
+
+    async fn on_report(&mut self, report: Report) {
+        self.playback.on_report(report, Instant::now());
         self.sync().await;
     }
 
@@ -639,6 +743,7 @@ impl Worker {
                     let list = library.list(&id).map(|list| list.tracks.clone());
                     list.ok_or_else(|| "This playlist doesn't exist anymore.".to_string())
                 }
+                Route::Local => Ok(local::all().iter().map(|t| t.id.clone()).collect()),
                 route => catalog.page(route).await.map(|page| page.queue()),
             };
             match tracks {
@@ -905,6 +1010,14 @@ impl Worker {
     }
 
     fn load_lyrics(&self, id: String) {
+        if local::is_local(&id) {
+            let ui = self.ui.clone();
+            tokio::task::spawn_blocking(move || {
+                let lyrics = local::lyrics(&id);
+                ui.send(Event::Lyrics(id, Ok(lyrics)));
+            });
+            return;
+        }
         let Some(catalog) = self.catalog.clone() else {
             return;
         };
@@ -971,10 +1084,11 @@ impl Worker {
         let Some(catalog) = self.catalog.clone() else {
             return;
         };
-        let (own, ui) = (catalog.clone(), self.ui.clone());
+        let (own, ui, hearts) = (catalog.clone(), self.ui.clone(), self.hearts.clone());
         tokio::spawn(async move {
             // Ohne die Liste gibt es bis zur nächsten Verbindung keine Herzen.
             if let Ok(ids) = own.liked_ids().await {
+                *hearts.lock().unwrap() = Some(ids.iter().cloned().collect());
                 ui.send(Event::Liked(ids));
             }
         });
@@ -1006,7 +1120,35 @@ impl Worker {
         });
     }
 
+    /// Die Taste gibt nur Herzen und nimmt keine weg, denn im Spiel sieht man ja nicht hin.
+    fn like_current(&self) {
+        let Some(id) = self.track.as_ref().map(|track| track.id.clone()) else {
+            return;
+        };
+        // Lieblingssongs sind bei Spotify, dort gibt es eigene Dateien nicht.
+        if local::is_local(&id) {
+            return;
+        }
+        let known = match &*self.hearts.lock().unwrap() {
+            Some(hearts) => hearts.contains(&id),
+            // Noch keine Verbindung
+            None => return,
+        };
+        if !known {
+            self.ui.send(Event::LikedByKey(id.clone()));
+            self.like(id, true);
+        }
+        hotkeys::tell(hotkeys::Note::Liked(!known));
+    }
+
     fn like(&self, id: String, on: bool) {
+        if let Some(hearts) = &mut *self.hearts.lock().unwrap() {
+            if on {
+                hearts.insert(id.clone());
+            } else {
+                hearts.remove(&id);
+            }
+        }
         // Beim Testen bleibt das echte Konto unberührt.
         if settings::is_test() {
             log::warn!("Herz {id}: {on}");
@@ -1189,6 +1331,7 @@ impl Worker {
             || self.playback.paused
             || !self.playback.queue.runs_out()
             || self.extended.as_deref() == Some(last)
+            || local::is_local(last)
             || !settings::Prefs::load().endless
         {
             return;
@@ -1217,7 +1360,7 @@ impl Worker {
     }
 
     fn stop_music(&mut self) {
-        if self.track.is_some() && !self.playback.paused {
+        if self.track.is_some() && !self.playback.paused && !self.playback.is_local() {
             self.send_to_soloist(soloist::command("pause"));
         }
         self.playback.stop();
@@ -1252,6 +1395,7 @@ impl Worker {
             Message::Volume(volume) => {
                 if volume != self.volume {
                     self.volume = volume;
+                    local_player::set_volume(volume);
                     self.ui.send(Event::Volume(f32::from(volume) / 100.0));
                 }
                 return;
@@ -1270,6 +1414,9 @@ impl Worker {
         self.extend_queue();
         for command in self.playback.take_commands() {
             self.send_to_soloist(command);
+        }
+        for order in self.playback.take_orders() {
+            let _ = self.files.send(order);
         }
         if let Some(message) = self.playback.take_error() {
             self.ui.send(Event::Error(message));
@@ -1318,7 +1465,8 @@ impl Worker {
                 let ms = old.heard.as_millis().min(old.duration_ms.into()) as u32;
                 if settings::Prefs::load().history {
                     let reaction = Reaction::from_listening(ms, old.duration_ms, track.is_some());
-                    if let Some(reaction) = reaction {
+                    // Discover sucht bei Spotify, dafür helfen nur Titel von dort.
+                    if let Some(reaction) = reaction.filter(|_| !local::is_local(&old.id)) {
                         taste::add(&old.id, reaction);
                     }
                     if ms >= history::MIN_MS {
@@ -1357,6 +1505,12 @@ impl Worker {
         if same && !self.guessed {
             return;
         }
+        if local::is_local(&id) {
+            let gone = || Arc::new(unknown_track(&id, "File not found"));
+            self.track = Some(local::track(&id).unwrap_or_else(gone));
+            self.guessed = false;
+            return;
+        }
         if let Some(catalog) = self.catalog.clone() {
             if self.looked_up.as_ref() != Some(&id) && catalog.known_track(&id).is_none() {
                 self.looked_up = Some(id.clone());
@@ -1384,6 +1538,14 @@ impl Worker {
         track.id = id;
         self.track = Some(Arc::new(track));
         self.guessed = true;
+    }
+}
+
+/// Fängt die Musik mit einem Titel von Spotify an? Ohne `start` zählt die ganze Liste.
+pub fn needs_soloist(tracks: &[String], start: Option<usize>) -> bool {
+    match start.and_then(|start| tracks.get(start)) {
+        Some(first) => !local::is_local(first),
+        None => !tracks.iter().all(|id| local::is_local(id)),
     }
 }
 
@@ -1426,9 +1588,13 @@ fn track_from_item(item: &Item) -> Track {
 
 async fn download_image(http: &reqwest::Client, url: &str, limit: u32) -> Option<egui::ColorImage> {
     let name = url.to_string();
-    let saved = tokio::task::spawn_blocking(move || cache::load_cover(&name));
+    let saved = tokio::task::spawn_blocking(move || match local::cover_path(&name) {
+        Some(path) => std::fs::read(path).ok(),
+        None => cache::load_cover(&name),
+    });
     let (bytes, is_new) = match saved.await.ok()? {
         Some(bytes) => (bytes, false),
+        None if url.starts_with("file:") => return None,
         None => {
             let response = http.get(url).send().await.ok()?;
             let bytes = response.error_for_status().ok()?.bytes().await.ok()?;
@@ -1450,4 +1616,69 @@ async fn download_image(http: &reqwest::Client, url: &str, limit: u32) -> Option
     })
     .await
     .ok()?
+}
+
+/// Was geht mit einer Anmeldung über eine andere Kennung? Liest nur.
+/// Mit `RUSTIFY_PROBE_TOKEN` gilt dieser Zugang, mit `RUSTIFY_DATA_DIR` die Test-Anmeldung.
+#[cfg(test)]
+mod probe {
+    use super::*;
+
+    fn show<T>(name: &str, result: Result<T, String>, count: impl Fn(&T) -> usize) {
+        match result {
+            Ok(value) => println!("JA   {name}: {}", count(&value)),
+            Err(error) => println!("NEIN {name}: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "braucht eine Anmeldung"]
+    async fn own_client() {
+        let session = match std::env::var("RUSTIFY_PROBE_TOKEN") {
+            Ok(token) => connect_session(&token).await,
+            Err(_) if settings::is_test() => match settings::load_login() {
+                Some(refresh) => login_with_refresh(refresh).await,
+                None => return,
+            },
+            Err(_) => return,
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(LoginError::Rejected(error) | LoginError::Offline(error)) => {
+                println!("NEIN Verbindung: {error}");
+                return;
+            }
+        };
+        println!("JA   Verbindung");
+        let catalog = Catalog::new(session);
+        show("Lieblingslieder", catalog.liked_ids().await, Vec::len);
+        show("Playlists", catalog.playlists().await, Vec::len);
+        show("Gefolgte Künstler", catalog.followed_ids().await, Vec::len);
+        let track = "4uLU6hMCjMI75M1A2tKUQC".to_string();
+        let tracks = catalog.tracks(std::slice::from_ref(&track)).await;
+        show("Titel-Infos", tracks, Vec::len);
+        let search = catalog.page(Route::Search("juice wrld".into())).await;
+        show("Suche", search, |page| page.tracks.len());
+        let artist = catalog
+            .page(Route::Artist("4MCBfE4596Uoi2O4DtmEMz".into()))
+            .await;
+        show("Künstler", artist, |page| page.tracks.len());
+        show("Songtext", catalog.lyrics(&track).await, |text| {
+            text.is_some().into()
+        });
+        show("Radio", catalog.radio(&track).await, |_| 1);
+        // Die Streams fehlen sonst still, darum werden sie hier gezählt.
+        let details = catalog.details(&track).await;
+        show("Song-Details", details, |song| {
+            song.streams.unwrap_or_default() as usize
+        });
+        let album = catalog
+            .page(Route::Album("6tkjU4Umpo79wwkgPMV3nZ".into()))
+            .await;
+        show("Streams im Album", album, |page| page.notes.len());
+        let artist = catalog
+            .page(Route::Artist("4MCBfE4596Uoi2O4DtmEMz".into()))
+            .await;
+        show("Streams beim Künstler", artist, |page| page.notes.len());
+    }
 }
