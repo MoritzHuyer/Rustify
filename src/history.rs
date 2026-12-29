@@ -10,10 +10,14 @@ use std::{
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::{
+    catalog::with_commas,
     model::{Daytime, Habits, Period, Span},
     settings,
 };
 
+/// Was Rustify selbst mitgezählt hat und was von Spotify kam, ist derselbe Titel, wenn beides
+/// höchstens so viele Sekunden auseinanderliegt.
+const SAME: u64 = 120;
 /// Erst ab dieser Zeit zählt ein Titel als gehört.
 pub const MIN_MS: u32 = 30_000;
 
@@ -57,18 +61,63 @@ pub fn add(id: &str, ms: u32) {
 }
 
 pub fn clear() -> std::io::Result<()> {
-    match std::fs::remove_file(settings::history_file()) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    for file in [settings::history_file(), settings::imported_file()] {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
     }
+    Ok(())
+}
+
+/// Ist auch der ältere Verlauf von Spotify dabei?
+pub fn has_import() -> bool {
+    settings::imported_file().exists()
 }
 
 pub fn load() -> Vec<Play> {
-    parse(&std::fs::read_to_string(settings::history_file()).unwrap_or_default())
+    let read = |file| parse(&std::fs::read_to_string(file).unwrap_or_default());
+    join(
+        read(settings::history_file()),
+        read(settings::imported_file()),
+    )
+}
+
+/// Der eigene Verlauf und der von Spotify, nach Zeit sortiert. Dort steht auch, was mit
+/// Rustify gehört wurde, das soll nicht doppelt zählen.
+fn join(own: Vec<Play>, imported: Vec<Play>) -> Vec<Play> {
+    if imported.is_empty() {
+        return own;
+    }
+    let mut times: HashMap<&str, Vec<u64>> = HashMap::new();
+    for play in &own {
+        times.entry(&play.id).or_default().push(play.at);
+    }
+    let is_new = |play: &Play| {
+        let times = times.get(&*play.id);
+        !times.is_some_and(|times| times.iter().any(|at| at.abs_diff(play.at) <= SAME))
+    };
+    let mut plays: Vec<Play> = imported.into_iter().filter(is_new).collect();
+    drop(times);
+    plays.extend(own);
+    plays.sort_by_key(|play| play.at);
+    plays
+}
+
+/// So steht es in der Datei.
+pub fn format(plays: &[Play]) -> String {
+    let lines = plays
+        .iter()
+        .map(|play| format!("{}\t{}\t{}\n", play.at, play.id, play.ms));
+    lines.collect()
+}
+
+pub fn year(at: u64) -> i32 {
+    local_time(at).year()
 }
 
 /// Kaputte Zeilen werden übersprungen.
-fn parse(text: &str) -> Vec<Play> {
+pub fn parse(text: &str) -> Vec<Play> {
     text.lines()
         .filter_map(|line| {
             let mut parts = line.split('\t');
@@ -297,6 +346,8 @@ pub fn format_duration(ms: u64) -> String {
     let minutes = ms / 60_000;
     match minutes / 60 {
         0 => format!("{minutes} min"),
+        // Bei so viel zählt die einzelne Minute nicht mehr.
+        hours @ 1000.. => format!("{} hr", with_commas(hours)),
         hours => format!("{hours} hr {} min", minutes % 60),
     }
 }
@@ -359,6 +410,17 @@ mod tests {
     }
 
     #[test]
+    fn counts_songs_from_both_sources_once() {
+        let own = parse("5000\ta\t60000\n9000\tb\t60000");
+        let imported = parse("100\ta\t60000\n4990\ta\t60000\n9000\ta\t60000");
+        let plays = join(own, imported);
+        assert_eq!(format(&plays).lines().count(), 4);
+        assert_eq!(parse(&format(&plays)), plays);
+        assert!(plays.is_sorted_by_key(|play| play.at));
+        assert_eq!(plays.iter().filter(|play| play.at == 4990).count(), 0);
+    }
+
+    #[test]
     fn knows_how_often_a_song_was_played() {
         // Mittags, damit es in jeder Zeitzone derselbe Tag ist
         let plays = parse("43200\ta\t60000\n129600\ta\t60000\n50000\tb\t60000");
@@ -375,6 +437,7 @@ mod tests {
         assert_eq!(summary.plays, 3);
         assert_eq!(summary.tracks, [("a".to_string(), 2), ("b".to_string(), 1)]);
         assert_eq!(format_duration(summary.total_ms), "1 hr 2 min");
+        assert_eq!(format_duration(3_600_000 * 4_321), "4,321 hr");
         assert_eq!(summarize(&[], 0), Summary::default());
     }
 }

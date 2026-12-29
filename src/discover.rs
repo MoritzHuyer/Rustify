@@ -25,6 +25,9 @@ const SEEDS: usize = 18;
 /// So viele alte Vorschläge kommen nicht noch einmal.
 const REMEMBER: usize = 400;
 const DAY: u64 = 24 * 60 * 60;
+/// Was in dieser Zeit lief, sagt etwas über den Geschmack, aber nur die häufigsten Titel.
+const TASTE_DAYS: u64 = 2 * 365;
+const TASTE_TRACKS: usize = 2000;
 
 /// Was sich die Suche während der Laufzeit merkt
 #[derive(Default)]
@@ -158,7 +161,10 @@ impl Catalog {
     async fn learn(&self) -> Result<Knowledge, String> {
         let ids = self.liked_ids().await?;
         let liked = self.tracks(&ids).await?;
-        let summary = history::summarize(&history::load(), 0);
+        // Ein alter Verlauf reicht weit zurück, aber der Geschmack ändert sich.
+        let since = history::now().saturating_sub(TASTE_DAYS * DAY);
+        let mut summary = history::summarize(&history::load(), since);
+        summary.tracks.truncate(TASTE_TRACKS);
         let notes = taste::load();
         let mut wanted: Vec<String> = summary.tracks.iter().map(|(id, _)| id.clone()).collect();
         wanted.extend(notes.iter().map(|note| note.id.clone()));

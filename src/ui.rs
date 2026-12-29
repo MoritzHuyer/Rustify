@@ -114,6 +114,8 @@ pub enum Action {
         folders: bool,
         list: Option<String>,
     },
+    /// Erklärt, wie der alte Verlauf von Spotify in den Rückblick kommt
+    ImportHistory,
     /// Eigene Datei im Explorer zeigen
     ShowFile(String),
     /// Eigene Datei aus Rustify nehmen (sie bleibt auf dem PC)
@@ -417,6 +419,12 @@ impl View<'_> {
                                 self.go(Route::Stats(period));
                             }
                         }
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.with_layout(right, |ui| {
+                            if ui.button("Import from Spotify").clicked() {
+                                self.actions.push(Action::ImportHistory);
+                            }
+                        });
                     });
                 }
                 if let Some(recap) = &page.recap {

@@ -27,7 +27,7 @@ use tokio::sync::{
 use crate::{
     autopilot, cache,
     catalog::Catalog,
-    history, hotkeys,
+    history, hotkeys, import,
     library::{self, Blocked},
     local,
     local_player::{self, Order, Report},
@@ -129,6 +129,10 @@ pub enum Command {
     },
     /// In den Ordnern nach neuen Dateien sehen
     RefreshFiles,
+    /// Den alten Verlauf aus Dateien von Spotify übernehmen
+    ImportHistory(Vec<PathBuf>),
+    /// Der Verlauf hat sich geändert, das Mischen soll es wissen.
+    HistoryChanged,
     /// Nach einer neuen Version suchen. `true`: auf Knopfdruck, dann werden auch Fehler gezeigt
     CheckUpdate(bool),
 }
@@ -167,6 +171,7 @@ pub enum Event {
     /// In den Ordnern hat sich etwas getan
     FilesChanged,
     FilesFailed(String),
+    HistoryImported(Result<import::Imported, String>),
     /// Der Autopilot spielt jetzt die Musik für dieses Programm.
     Scene(String),
     Update(update::State),
@@ -568,6 +573,8 @@ impl Worker {
             Command::NewPicks => return self.new_picks(),
             Command::AddFiles { paths, list } => return self.add_files(paths, list),
             Command::RefreshFiles => return self.refresh_files(),
+            Command::ImportHistory(paths) => return self.import_history(paths),
+            Command::HistoryChanged => return self.remember_heard(),
             Command::CheckUpdate(by_hand) => return self.check_update(by_hand),
             Command::Dismiss(id) => self.dismiss(&id),
             Command::NeedTracks(ids) => return self.load_tracks(ids),
@@ -707,6 +714,15 @@ impl Worker {
             if local::refresh() {
                 ui.send(Event::FilesChanged);
             }
+        });
+    }
+
+    fn import_history(&self, paths: Vec<PathBuf>) {
+        let (ui, commands) = (self.ui.clone(), self.commands.clone());
+        tokio::task::spawn_blocking(move || {
+            let result = import::import(&paths);
+            let _ = commands.send(Command::HistoryChanged);
+            ui.send(Event::HistoryImported(result));
         });
     }
 

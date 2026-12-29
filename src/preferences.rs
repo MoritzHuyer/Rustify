@@ -41,7 +41,7 @@ impl App {
                 self.everywhere(ui);
                 self.program(ui);
                 self.updates(ui);
-                self.data(ui);
+                self.data(ui, actions);
                 shortcuts(ui);
                 account(ui, actions);
                 about(ui);
@@ -610,7 +610,7 @@ impl App {
         });
     }
 
-    fn data(&mut self, ui: &mut Ui) {
+    fn data(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         card(ui, "Your data", |ui| {
             let hint = "Used for your recap, mixes and Discover. It never leaves this PC.";
             row(ui, "Keep listening history", hint, |ui| {
@@ -618,8 +618,18 @@ impl App {
             });
             row(
                 ui,
+                "Import from Spotify",
+                "Adds what you played before Rustify to your recap",
+                |ui| {
+                    if ui.button("Import").clicked() {
+                        actions.push(Action::ImportHistory);
+                    }
+                },
+            );
+            row(
+                ui,
                 "Delete listening history",
-                "Your recap starts over",
+                "Your recap starts over, imported history included",
                 |ui| {
                     if ui.button("Delete").clicked() {
                         self.dialog = Some(Dialog::ClearHistory);

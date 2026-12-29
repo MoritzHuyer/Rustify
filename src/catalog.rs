@@ -518,7 +518,12 @@ impl Catalog {
             .into();
             return Ok(page);
         }
-        page.subtitle = "Only what you play in Rustify counts. It stays on this PC.".into();
+        page.subtitle = if history::has_import() {
+            "From Rustify and your Spotify history. It stays on this PC."
+        } else {
+            "Only what you play in Rustify counts. It stays on this PC."
+        }
+        .into();
         // Der gleich lange Zeitraum davor, falls der Verlauf überhaupt so weit zurückreicht
         let before = period.seconds().and_then(|seconds| {
             let start = since.saturating_sub(seconds);
@@ -1191,7 +1196,7 @@ fn facts(
         .unwrap_or(format!("{daily} a day"));
     let plays_note = before
         .and_then(|before| change(recent.plays as u64, before.plays as u64))
-        .unwrap_or(format!("{} a day", recent.plays as u64 / days));
+        .unwrap_or(format!("{} a day", (recent.plays as u64 / days).max(1)));
     let again = 100 - recent.tracks.len() * 100 / recent.plays.max(1);
     let (best_day, best_ms) = history::best_day(plays, since).unwrap_or_default();
     // Bei sehr langen Verläufen werden nicht alle Titel nachgeschlagen.
@@ -1207,13 +1212,17 @@ fn facts(
     };
     vec![
         fact("Time", history::format_duration(recent.total_ms), time_note),
-        fact("Plays", recent.plays.to_string(), plays_note),
+        fact("Plays", with_commas(recent.plays as u64), plays_note),
         fact(
             "Songs",
-            recent.tracks.len().to_string(),
+            with_commas(recent.tracks.len() as u64),
             format!("{again}% repeats"),
         ),
-        fact("Artists", format!("{artists}{more}"), most),
+        fact(
+            "Artists",
+            format!("{}{more}", with_commas(artists as u64)),
+            most,
+        ),
         fact("Best day", history::format_duration(best_ms), best_day),
         fact(
             "Streak",

@@ -33,7 +33,7 @@ while it sits idle.
   Spotify in playlists and the queue. Folders are watched for new songs, and `.lrc` lyrics next to a file show up too.
   Rustify never changes or deletes your files.
 - **Listening recap** with your top songs, artists and albums, how they moved, when you listen, streaks and what you
-  played last. It is stored only on your PC
+  played last. It is stored only on your PC, and you can import your older history from Spotify
 - Media keys, tray icon and an offline view
 
 ## What you need
@@ -74,6 +74,7 @@ The complete list is in the settings.
 | Window, title bar, icons and logo | `src/main.rs`, `src/titlebar.rs`, `src/icons.rs`, `src/brand.rs`, `src/meter.rs` |
 | Pages, song panel, player bar | `src/ui.rs`, `src/song.rs`, `src/panel.rs` |
 | Looking up music (via [librespot](https://github.com/librespot-org/librespot)) | `src/catalog.rs` |
+| Recap and listening history | `src/history.rs`, `src/import.rs`, `src/charts.rs` |
 | Playback | `src/playback.rs`, `src/soloist.rs`, `src/worker.rs` |
 | Your own music files | `src/local.rs`, `src/local_player.rs` |
 

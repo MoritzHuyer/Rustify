@@ -125,6 +125,11 @@ pub fn history_file() -> PathBuf {
     data_dir().join("verlauf.txt")
 }
 
+/// Der ältere Verlauf aus der Datei von Spotify (siehe `import.rs`)
+pub fn imported_file() -> PathBuf {
+    data_dir().join("spotify-verlauf.txt")
+}
+
 /// Was gefallen hat und was übersprungen wurde
 pub fn taste_file() -> PathBuf {
     data_dir().join("geschmack.txt")

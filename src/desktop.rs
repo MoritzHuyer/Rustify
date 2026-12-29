@@ -106,12 +106,21 @@ pub fn show_window(ctx: &egui::Context) {
 
 // ---------- Dateien ----------
 
-/// Öffnet das Auswahlfenster von Windows, für Musikdateien oder für ganze Ordner. Es läuft
-/// für sich, damit Rustify nicht stehen bleibt. Beim Abbrechen passiert nichts.
-pub fn pick_music(folders: bool, done: impl FnOnce(Vec<PathBuf>) + Send + 'static) {
+/// Was im Auswahlfenster zu finden ist
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pick {
+    Music,
+    MusicFolders,
+    /// Der Verlauf von Spotify
+    History,
+}
+
+/// Öffnet das Auswahlfenster von Windows. Es läuft für sich, damit Rustify nicht stehen
+/// bleibt. Beim Abbrechen passiert nichts.
+pub fn pick(what: Pick, done: impl FnOnce(Vec<PathBuf>) + Send + 'static) {
     let owner = WINDOW.load(Ordering::Relaxed);
     std::thread::spawn(move || {
-        match unsafe { ask_for_paths(folders, HWND(owner as *mut _)) } {
+        match unsafe { ask_for_paths(what, HWND(owner as *mut _)) } {
             Ok(paths) if !paths.is_empty() => done(paths),
             Ok(_) => {}
             // Auch Abbrechen kommt als Fehler an.
@@ -121,18 +130,22 @@ pub fn pick_music(folders: bool, done: impl FnOnce(Vec<PathBuf>) + Send + 'stati
     });
 }
 
-unsafe fn ask_for_paths(folders: bool, owner: HWND) -> windows::core::Result<Vec<PathBuf>> {
+unsafe fn ask_for_paths(what: Pick, owner: HWND) -> windows::core::Result<Vec<PathBuf>> {
     let endings: Vec<String> = local::ENDINGS
         .iter()
         .map(|end| format!("*.{end}"))
         .collect();
-    let (name, endings) = (HSTRING::from("Music"), HSTRING::from(endings.join(";")));
+    let (name, endings) = match what {
+        Pick::History => ("Spotify history", "*.zip;*.json".to_string()),
+        _ => ("Music", endings.join(";")),
+    };
+    let (name, endings) = (HSTRING::from(name), HSTRING::from(endings));
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         let mut options = dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM;
-        if folders {
+        if what == Pick::MusicFolders {
             options |= FOS_PICKFOLDERS;
         } else {
             dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
@@ -141,10 +154,10 @@ unsafe fn ask_for_paths(folders: bool, owner: HWND) -> windows::core::Result<Vec
             }])?;
         }
         dialog.SetOptions(options)?;
-        dialog.SetTitle(&HSTRING::from(if folders {
-            "Add a music folder"
-        } else {
-            "Add music files"
+        dialog.SetTitle(&HSTRING::from(match what {
+            Pick::Music => "Add music files",
+            Pick::MusicFolders => "Add a music folder",
+            Pick::History => "Choose the file from Spotify",
         }))?;
         dialog.Show(Some(owner))?;
         let results = dialog.GetResults()?;

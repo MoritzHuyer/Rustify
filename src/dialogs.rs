@@ -19,7 +19,12 @@ pub enum Dialog {
         name: String,
     },
     ClearHistory,
+    /// Erklärt, wie man an den alten Verlauf kommt
+    ImportHistory,
 }
+
+/// Hier bekommt man seine Daten von Spotify.
+const PRIVACY_PAGE: &str = "https://www.spotify.com/account/privacy/";
 
 pub enum Answer {
     Open,
@@ -38,6 +43,7 @@ impl Dialog {
                 Self::Rename { .. } => ("Rename playlist", "Save"),
                 Self::Delete { .. } => ("Delete playlist?", "Delete"),
                 Self::ClearHistory => ("Delete listening history?", "Delete"),
+                Self::ImportHistory => ("Import your Spotify history", "Choose file"),
             };
             ui.label(strong(title, 19.0));
             ui.add_space(6.0);
@@ -60,6 +66,22 @@ impl Dialog {
                 }
                 Self::ClearHistory => {
                     ui.label("This clears your recap and can't be undone.");
+                    true
+                }
+                Self::ImportHistory => {
+                    ui.label(
+                        "Add everything you played before Rustify to your recap.\n\n\
+                         1. Ask Spotify for your “Extended streaming history”. \
+                         It can take up to 30 days.\n\
+                         2. Spotify emails you a ZIP file. Choose it here or drop it \
+                         into this window.",
+                    );
+                    ui.add_space(6.0);
+                    if ui.button("Open Spotify's privacy page").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(PRIVACY_PAGE));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(weak("The file is only read on this PC.", 12.5));
                     true
                 }
                 Self::Delete { name, .. } => {

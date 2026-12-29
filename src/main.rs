@@ -20,6 +20,7 @@ mod fonts;
 mod history;
 mod hotkeys;
 mod icons;
+mod import;
 mod install;
 mod library;
 mod liked;
@@ -63,7 +64,9 @@ use filter::Filter;
 use fonts::Fonts;
 use icons::Icon;
 use library::Library;
-use model::{ArtistInfo, Card, Mix, Page, PlayerState, Route, Track, plural, plural_titles};
+use model::{
+    ArtistInfo, Card, Mix, Page, Period, PlayerState, Route, Track, plural, plural_titles,
+};
 use panel::{LyricsView, Panel};
 use recent::Recent;
 use settings::Prefs;
@@ -484,6 +487,7 @@ impl App {
                     self.show_files_again();
                     self.show_message(message);
                 }
+                Event::HistoryImported(result) => self.history_imported(result),
                 Event::Sound(sound) => self.setup.update(sound),
                 Event::Update(state) => self.update_changed(state),
                 Event::Volume(volume) => {
@@ -706,6 +710,25 @@ impl App {
         self.notify("Removed from Rustify. Your files are still on your PC.".into());
     }
 
+    fn history_imported(&mut self, result: Result<import::Imported, String>) {
+        let import::Imported { new, years } = match result {
+            Ok(imported) => imported,
+            Err(message) => return self.show_message(message),
+        };
+        self.notify(if new == 0 {
+            "You already have all of this history.".into()
+        } else {
+            let (first, last) = years;
+            let plays = catalog::with_commas(new as u64);
+            format!("Added {plays} plays. Your history goes from {first} to {last}.")
+        });
+        if matches!(self.route, Route::Stats(_)) {
+            self.load_route();
+        } else if self.route != Route::Settings {
+            self.go(Route::Stats(Period::All));
+        }
+    }
+
     /// Dateien aus dem Explorer: Solange sie über dem Fenster schweben, steht da, wohin sie
     /// kommen. Auf der Seite einer eigenen Liste landen sie gleich dort.
     fn drop_files(&mut self, ctx: &egui::Context) {
@@ -713,12 +736,21 @@ impl App {
             Route::Own(id) if !self.full && self.mini.is_none() => self.library.list(id),
             _ => None,
         };
-        let (hovering, dropped) = ctx.input(|i| {
+        let (hovering, hovers_history, dropped) = ctx.input(|i| {
             let dropped = i.raw.dropped_files.iter();
             let paths: Vec<PathBuf> = dropped.filter_map(|file| file.path.clone()).collect();
-            (!i.raw.hovered_files.is_empty(), paths)
+            let mut hovered = i.raw.hovered_files.iter();
+            let hovering = !i.raw.hovered_files.is_empty();
+            let history = hovered.any(|f| f.path.as_deref().is_some_and(import::is_history));
+            (hovering, history, paths)
         });
-        if !dropped.is_empty() {
+        if dropped.iter().any(|path| import::is_history(path)) {
+            self.dialog = None;
+            self.notify("Reading your Spotify history …".into());
+            self.send(Command::ImportHistory(dropped));
+        } else if hovers_history {
+            ui::drop_hint(ctx, "Drop to import your Spotify history");
+        } else if !dropped.is_empty() {
             let list = list.map(|list| list.id.clone());
             self.send(Command::AddFiles {
                 paths: dropped,
@@ -898,6 +930,12 @@ impl App {
             Some(Dialog::Delete { id, .. }) => {
                 self.library.delete(&id);
                 self.library_changed(ctx);
+            }
+            Some(Dialog::ImportHistory) => {
+                let commands = self.commands.clone();
+                desktop::pick(desktop::Pick::History, move |paths| {
+                    let _ = commands.send(Command::ImportHistory(paths));
+                });
             }
             Some(Dialog::ClearHistory) => match history::clear().and_then(|()| taste::clear()) {
                 Ok(()) => {
@@ -1540,10 +1578,16 @@ impl App {
             Action::ToggleFull => self.toggle_full(ctx),
             Action::PickFiles { folders, list } => {
                 let commands = self.commands.clone();
-                desktop::pick_music(folders, move |paths| {
+                let what = if folders {
+                    desktop::Pick::MusicFolders
+                } else {
+                    desktop::Pick::Music
+                };
+                desktop::pick(what, move |paths| {
                     let _ = commands.send(Command::AddFiles { paths, list });
                 });
             }
+            Action::ImportHistory => self.dialog = Some(Dialog::ImportHistory),
             Action::ShowFile(id) => match local::path(&id) {
                 Some(path) if path.exists() => desktop::show_in_folder(&path),
                 _ => self.show_message("The file isn't there anymore.".into()),
