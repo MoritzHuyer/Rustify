@@ -4,8 +4,8 @@ use eframe::egui::{Align2, Color32, CornerRadius, FontId, Rect, Sense, Ui, pos2,
 
 use crate::{
     history::format_duration,
-    model::Habits,
-    ui::{HOVER, WEAK, accent, draw_text, strong, weak},
+    model::{Habits, Recap},
+    ui::{HOVER, WEAK, accent, draw_text, headline, strong, weak},
 };
 
 const WEEKDAYS: [&str; 7] = [
@@ -27,8 +27,64 @@ struct Bar {
     ms: u64,
 }
 
+const GAP: f32 = 14.0;
+
+/// Zahlen und Diagramme oben im Rückblick
+pub fn recap(ui: &mut Ui, recap: &Recap) {
+    facts(ui, recap);
+    // Bei vielen Balken steht nur unter jedem siebten etwas.
+    let every = if recap.activity.len() > 14 { 7 } else { 1 };
+    let last = recap.activity.len().saturating_sub(1);
+    let activity: Vec<Bar> = recap
+        .activity
+        .iter()
+        .enumerate()
+        .map(|(index, span)| Bar {
+            label: if (last - index).is_multiple_of(every) {
+                span.short.clone()
+            } else {
+                String::new()
+            },
+            name: span.name.clone(),
+            ms: span.ms,
+        })
+        .collect();
+    if activity.len() > 1 {
+        ui.add_space(GAP);
+        let size = vec2(ui.available_width(), HEIGHT);
+        let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+        bars(ui, area, "Listening over time", &activity);
+    }
+    habits(ui, &recap.habits);
+}
+
+/// Die wichtigsten Zahlen als Kacheln
+fn facts(ui: &mut Ui, recap: &Recap) {
+    ui.add_space(16.0);
+    let columns = if ui.available_width() > 980.0 { 6 } else { 3 };
+    let gap = 10.0;
+    let width = (ui.available_width() + gap) / columns as f32 - gap;
+    for (row, facts) in recap.facts.chunks(columns).enumerate() {
+        if row > 0 {
+            ui.add_space(gap - ui.spacing().item_spacing.y);
+        }
+        let size = vec2(ui.available_width(), 84.0);
+        let (line, _) = ui.allocate_exact_size(size, Sense::hover());
+        for (column, fact) in facts.iter().enumerate() {
+            let left = line.left() + column as f32 * (width + gap);
+            let rect = Rect::from_min_size(pos2(left, line.top()), vec2(width, line.height()));
+            ui.painter().rect_filled(rect, 6.0, Color32::from_gray(32));
+            let (x, room) = (rect.left() + 14.0, width - 24.0);
+            let top = rect.top();
+            draw_text(ui, pos2(x, top + 10.0), room, weak(&fact.label, 12.5));
+            headline(ui, pos2(x, top + 27.0), room, &fact.value, 21.0);
+            draw_text(ui, pos2(x, top + 57.0), room, weak(&fact.note, 12.0));
+        }
+    }
+}
+
 /// Wann gehört wird: links nach Uhrzeit, rechts nach Wochentag.
-pub fn habits(ui: &mut Ui, habits: &Habits) {
+fn habits(ui: &mut Ui, habits: &Habits) {
     let hours: Vec<Bar> = habits
         .hours
         .iter()
@@ -54,12 +110,11 @@ pub fn habits(ui: &mut Ui, habits: &Habits) {
         })
         .collect();
 
-    ui.add_space(18.0);
+    ui.add_space(GAP);
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
-    let gap = 14.0;
-    let split = area.left() + (area.width() - gap) * 0.62;
+    let split = area.left() + (area.width() - GAP) * 0.62;
     let left = Rect::from_min_max(area.min, pos2(split, area.bottom()));
-    let right = Rect::from_min_max(pos2(split + gap, area.top()), area.max);
+    let right = Rect::from_min_max(pos2(split + GAP, area.top()), area.max);
     bars(ui, left, "When you listen", &hours);
     bars(ui, right, "Days you listen", &days);
 }

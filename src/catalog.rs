@@ -30,8 +30,8 @@ use crate::{
     library::Blocked,
     local,
     model::{
-        ArtistInfo, Card, Lyrics, Mix, Named, Page, Period, Route, Section, SongDetails, Track,
-        plural, plural_titles,
+        ArtistInfo, Card, Fact, Lyrics, Mix, Named, Page, Period, Recap, Route, Section,
+        SongDetails, Track, plural, plural_titles,
     },
     taste::song_name,
 };
@@ -45,6 +45,8 @@ const MIX: usize = 50;
 /// Mit weniger verschiedenen Titeln lohnt sich ein Mix aus dem Verlauf noch nicht.
 const MIN_PLAYED: usize = 6;
 const DAY: u64 = 24 * 60 * 60;
+/// Höchstens so viele verschiedene Titel schlägt der Rückblick nach.
+const RECAP_TRACKS: usize = 1500;
 const SIMILAR_WAIT: Duration = Duration::from_millis(1500);
 const STREAMS_WAIT: Duration = Duration::from_millis(1500);
 
@@ -505,7 +507,6 @@ impl Catalog {
             .seconds()
             .map_or(0, |seconds| history::now().saturating_sub(seconds));
         let recent = history::summarize(&plays, since);
-        let habits = history::habits(&plays, since);
 
         let mut page = Page::new(Route::Stats(period), "", "Your recap");
         if recent.plays == 0 {
@@ -517,55 +518,136 @@ impl Catalog {
             .into();
             return Ok(page);
         }
-        page.subtitle = format!(
-            "{} of music  ·  {} played",
-            history::format_duration(recent.total_ms),
-            plural_titles(recent.plays),
-        );
-        if habits.streak > 1 {
-            page.subtitle += &format!("  ·  {}-day streak", habits.streak);
-        }
-        page.habits = Some(habits);
-        let top = &recent.tracks[..recent.tracks.len().min(500)];
+        page.subtitle = "Only what you play in Rustify counts. It stays on this PC.".into();
+        // Der gleich lange Zeitraum davor, falls der Verlauf überhaupt so weit zurückreicht
+        let before = period.seconds().and_then(|seconds| {
+            let start = since.saturating_sub(seconds);
+            let first = plays.iter().map(|play| play.at).min()?;
+            (first <= start).then(|| history::summarize_between(&plays, start, since))
+        });
+
+        let top = &recent.tracks[..recent.tracks.len().min(RECAP_TRACKS)];
         let ids: Vec<String> = top.iter().map(|(id, _)| id.clone()).collect();
         let tracks = self.tracks(&ids).await?;
-
-        let mut counts: HashMap<&Named, usize> = HashMap::new();
+        let counts: HashMap<&str, usize> = top.iter().map(|(id, n)| (&**id, *n)).collect();
+        let heard = |id: &str| {
+            let ms = recent.time.get(id).copied().unwrap_or(0);
+            (counts.get(id).copied().unwrap_or(0), ms)
+        };
+        // Künstler und Alben nach Name, denn eigene Dateien haben keine Nummer.
+        let mut artists: HashMap<&Named, (usize, u64)> = HashMap::new();
+        let mut albums: HashMap<&Named, (usize, u64, &Arc<Track>)> = HashMap::new();
         for track in &tracks {
-            // Künstler von eigenen Dateien haben bei Spotify keine Seite.
-            if let Some(artist) = track.artists.first().filter(|a| !a.id.is_empty()) {
-                let count = top
-                    .iter()
-                    .find(|(id, _)| *id == track.id)
-                    .map_or(0, |(_, n)| *n);
-                *counts.entry(artist).or_default() += count;
+            let (count, ms) = heard(&track.id);
+            if let Some(artist) = track.artists.first() {
+                let entry = artists.entry(artist).or_default();
+                *entry = (entry.0 + count, entry.1 + ms);
+            }
+            if !track.album.id.is_empty() {
+                let entry = albums.entry(&track.album).or_insert((0, 0, track));
+                (entry.0, entry.1) = (entry.0 + count, entry.1 + ms);
             }
         }
-        let mut artists: Vec<(&Named, usize)> = counts.into_iter().collect();
-        artists
-            .sort_by(|(a, a_count), (b, b_count)| b_count.cmp(a_count).then(a.name.cmp(&b.name)));
-        let names: Vec<Named> = artists
-            .iter()
-            .map(|(artist, _)| (*artist).clone())
+        let most = artists.iter().max_by_key(|(_, heard)| **heard);
+        let most = most.map_or(String::new(), |(artist, _)| {
+            format!("Most: {}", artist.name)
+        });
+        page.recap = Some(Recap {
+            facts: facts(
+                &plays,
+                since,
+                &recent,
+                before.as_ref(),
+                (artists.len(), most),
+            ),
+            activity: history::activity(&plays, period),
+            habits: history::habits(&plays, since),
+        });
+
+        let mut artists: Vec<_> = artists
+            .into_iter()
+            .filter(|(artist, _)| !artist.id.is_empty() && artist.name != local::UNKNOWN_ARTIST)
             .collect();
+        artists.sort_by(|(a, a_heard), (b, b_heard)| {
+            b_heard.cmp(a_heard).then_with(|| a.name.cmp(&b.name))
+        });
+        let names: Vec<Named> = artists.iter().map(|(a, _)| (*a).clone()).collect();
         let mut cards = self.artist_cards(&names, 10).await?;
-        for (card, (_, count)) in cards.iter_mut().zip(&artists) {
-            card.subtitle = format!("Played {}", plural(*count, "time"));
+        for (rank, (card, (_, heard))) in cards.iter_mut().zip(&artists).enumerate() {
+            card.title = format!("{}. {}", rank + 1, card.title);
+            card.subtitle = format_heard(heard.0, heard.1);
         }
-        page.before = vec![Section {
-            title: "Your top artists".into(),
+        let mut albums: Vec<_> = albums.into_iter().collect();
+        albums.sort_by(|(a, a_heard), (b, b_heard)| {
+            let by_plays = (b_heard.0, b_heard.1).cmp(&(a_heard.0, a_heard.1));
+            by_plays.then_with(|| a.name.cmp(&b.name))
+        });
+        let album_cards = albums.iter().take(10).enumerate();
+        let album_cards = album_cards.map(|(rank, (album, (count, ms, track)))| Card {
+            route: Route::Album(album.id.clone()),
+            title: format!("{}. {}", rank + 1, album.name),
+            subtitle: format_heard(*count, *ms),
+            image: track.cover.clone(),
+            round: false,
+        });
+        let section = |title: &str, cards| Section {
+            title: title.into(),
             cards,
             max_rows: 1,
-        }];
-        page.tracks_title = "Your top songs".into();
-        page.tracks = Arc::new(
-            tracks
-                .iter()
-                .take(50)
-                .map(|track| track.id.clone())
-                .collect(),
-        );
+        };
+        page.before = vec![section("Top artists", cards)];
+        page.tracks_title = "Top songs".into();
+        let songs = tracks.iter().take(50);
+        page.tracks = Arc::new(songs.clone().map(|track| track.id.clone()).collect());
+        let old_ranks: Option<HashMap<&str, usize>> = before.as_ref().map(|before| {
+            let ranks = before.tracks.iter().enumerate();
+            ranks.map(|(rank, (id, _))| (&**id, rank)).collect()
+        });
+        page.notes = songs
+            .enumerate()
+            .map(|(rank, track)| {
+                let (count, ms) = heard(&track.id);
+                let mut note = format_heard(count, ms);
+                if let Some(ranks) = &old_ranks {
+                    note += &match ranks.get(&*track.id) {
+                        None => "  ·  new".into(),
+                        Some(old) if *old > rank => format!("  ·  ↑ {}", old - rank),
+                        Some(old) if *old < rank => format!("  ·  ↓ {}", rank - old),
+                        Some(_) => String::new(),
+                    };
+                }
+                (track.id.clone(), note)
+            })
+            .collect();
+        page.after = vec![
+            section("Top albums", album_cards.collect()),
+            section("Recently played", self.recently_played(&plays).await?),
+        ];
         Ok(page)
+    }
+
+    /// Was zuletzt lief, jeder Titel nur einmal
+    async fn recently_played(&self, plays: &[history::Play]) -> Result<Vec<Card>, String> {
+        let mut seen = HashSet::new();
+        let latest = plays.iter().rev().filter(|play| seen.insert(&play.id));
+        let latest: Vec<&history::Play> = latest.take(10).collect();
+        let ids: Vec<String> = latest.iter().map(|play| play.id.clone()).collect();
+        let tracks = self.tracks(&ids).await?;
+        let cards = latest.into_iter().filter_map(|play| {
+            let track = tracks.iter().find(|track| track.id == play.id)?;
+            Some(Card {
+                route: if local::is_local(&track.id) {
+                    Route::Local
+                } else {
+                    Route::Album(track.album.id.clone())
+                },
+                title: track.name.clone(),
+                subtitle: history::format_moment(play.at),
+                image: track.cover.clone(),
+                round: false,
+            })
+        });
+        Ok(cards.collect())
     }
 
     /// Songtext. `None`: Für diesen Titel gibt es keinen.
@@ -1084,6 +1166,71 @@ fn parse_lyrics(value: &serde_json::Value) -> Option<Lyrics> {
         .iter()
         .any(|(_, words)| !words.is_empty())
         .then_some(Lyrics { lines, synced })
+}
+
+/// "12 plays · 41 min"
+fn format_heard(plays: usize, ms: u64) -> String {
+    let time = history::format_duration(ms);
+    format!("{} · {time}", plural(plays, "play"))
+}
+
+/// Die Zahlen oben im Rückblick
+fn facts(
+    plays: &[history::Play],
+    since: u64,
+    recent: &history::Summary,
+    before: Option<&history::Summary>,
+    (artists, most): (usize, String),
+) -> Vec<Fact> {
+    let habits = history::habits(plays, since);
+    let first = plays.iter().map(|play| play.at).min().unwrap_or(since);
+    let days = (history::now().saturating_sub(since.max(first)) / DAY).max(1);
+    let daily = history::format_duration(recent.total_ms / days);
+    let time_note = before
+        .and_then(|before| change(recent.total_ms, before.total_ms))
+        .unwrap_or(format!("{daily} a day"));
+    let plays_note = before
+        .and_then(|before| change(recent.plays as u64, before.plays as u64))
+        .unwrap_or(format!("{} a day", recent.plays as u64 / days));
+    let again = 100 - recent.tracks.len() * 100 / recent.plays.max(1);
+    let (best_day, best_ms) = history::best_day(plays, since).unwrap_or_default();
+    // Bei sehr langen Verläufen werden nicht alle Titel nachgeschlagen.
+    let more = if recent.tracks.len() > RECAP_TRACKS {
+        "+"
+    } else {
+        ""
+    };
+    let fact = |label: &str, value: String, note: String| Fact {
+        label: label.into(),
+        value,
+        note,
+    };
+    vec![
+        fact("Time", history::format_duration(recent.total_ms), time_note),
+        fact("Plays", recent.plays.to_string(), plays_note),
+        fact(
+            "Songs",
+            recent.tracks.len().to_string(),
+            format!("{again}% repeats"),
+        ),
+        fact("Artists", format!("{artists}{more}"), most),
+        fact("Best day", history::format_duration(best_ms), best_day),
+        fact(
+            "Streak",
+            plural(habits.streak, "day"),
+            format!("Longest: {}", plural(habits.longest, "day")),
+        ),
+    ]
+}
+
+/// Verglichen mit dem Zeitraum davor
+fn change(now: u64, before: u64) -> Option<String> {
+    let percent = (now * 100).checked_div(before)?;
+    Some(match percent {
+        100 => "Same as before".into(),
+        101.. => format!("{}% more than before", percent - 100),
+        _ => format!("{}% less than before", 100 - percent),
+    })
 }
 
 fn load_error(error: impl std::fmt::Display) -> String {

@@ -238,11 +238,10 @@ impl View<'_> {
                 self.go(target);
             }
         }
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(18.0);
         ui.horizontal(|ui| {
-            ui.weak("Playlists");
+            ui.add_space(8.0);
+            ui.label(weak("Your library", 13.0));
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
             let center = pos2(rect.right() - 16.0, rect.center().y);
@@ -266,12 +265,7 @@ impl View<'_> {
         if playlists.is_none() {
             ui.spinner();
         }
-        let own: Vec<Card> = self
-            .library
-            .lists
-            .iter()
-            .map(|list| self.own_card(list))
-            .collect();
+        let own = self.library_cards();
         let playlists = playlists.unwrap_or_default();
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
@@ -327,8 +321,9 @@ impl View<'_> {
         }
         ui.add_space(4.0);
         ui.separator();
-        let own = self.library.lists.iter().map(|list| self.own_card(list));
-        let cards: Vec<Card> = own
+        let cards: Vec<Card> = self
+            .library_cards()
+            .into_iter()
             .chain(playlists.unwrap_or_default().iter().cloned())
             .collect();
         egui::ScrollArea::vertical()
@@ -347,6 +342,25 @@ impl View<'_> {
                     response.context_menu(|ui| self.card_menu(ui, card));
                 }
             });
+    }
+
+    /// Was über den Playlists von Spotify steht: Lieblingssongs, eigene Dateien, eigene Listen
+    fn library_cards(&self) -> Vec<Card> {
+        let fixed = |route, title: &str, subtitle: &str| Card {
+            route,
+            title: title.into(),
+            subtitle: subtitle.into(),
+            image: None,
+            round: false,
+        };
+        let own = self.library.lists.iter().map(|list| self.own_card(list));
+        [
+            fixed(Route::Liked, "Liked Songs", "Playlist"),
+            fixed(Route::Local, "Local files", "Music on this PC"),
+        ]
+        .into_iter()
+        .chain(own)
+        .collect()
     }
 
     pub fn own_card(&self, list: &OwnList) -> Card {
@@ -382,6 +396,18 @@ impl View<'_> {
                 } else {
                     self.header(ui, page);
                 }
+                if matches!(page.route, Route::Artists | Route::News) {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                        let tabs = [(Route::Artists, "Following"), (Route::News, "New releases")];
+                        for (route, label) in tabs {
+                            if ui.selectable_label(route == page.route, label).clicked() {
+                                self.go(route);
+                            }
+                        }
+                    });
+                }
                 if let Route::Stats(current) = page.route {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -393,8 +419,8 @@ impl View<'_> {
                         }
                     });
                 }
-                if let Some(habits) = &page.habits {
-                    charts::habits(ui, habits);
+                if let Some(recap) = &page.recap {
+                    charts::recap(ui, recap);
                 }
                 for section in &page.before {
                     self.cards(ui, &section.title, &section.cards, section.max_rows);
@@ -1325,15 +1351,12 @@ impl View<'_> {
     }
 }
 
-/// Die festen Seiten in der Seitenleiste
-fn places() -> [(Icon, &'static str, Route); 7] {
+/// Die festen Seiten in der Seitenleiste. Alles andere steht darunter in der Bibliothek.
+fn places() -> [(Icon, &'static str, Route); 4] {
     [
         (Icon::Home, "Home", Route::Home),
-        (Icon::Heart, "Liked Songs", Route::Liked),
-        (Icon::Folder, "Local files", Route::Local),
         (Icon::Compass, "Discover", Route::Mix(Mix::Discover)),
         (Icon::Person, "Artists", Route::Artists),
-        (Icon::Record, "New releases", Route::News),
         (Icon::Chart, "Recap", Route::Stats(Period::Month)),
     ]
 }
@@ -1348,7 +1371,11 @@ fn place_color(open: bool) -> Color32 {
 }
 
 fn is_same_place(route: &Route, place: &Route) -> bool {
-    route == place || matches!((route, place), (Route::Stats(_), Route::Stats(_)))
+    route == place
+        || matches!(
+            (route, place),
+            (Route::Stats(_), Route::Stats(_)) | (Route::News, Route::Artists)
+        )
 }
 
 /// Rundere Knöpfe und Menüs
@@ -1527,6 +1554,7 @@ fn play_button(
 fn middle_column(page: &Page) -> Option<&'static str> {
     match page.route {
         Route::Mix(Mix::Discover) => Some("Because you like"),
+        Route::Stats(_) => Some("Played"),
         _ if !page.notes.is_empty() => Some("Streams"),
         Route::Album(_) => None,
         _ => Some("Album"),

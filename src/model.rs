@@ -161,6 +161,34 @@ pub struct Habits {
     pub weekdays: [u64; 7],
     /// So viele Tage hintereinander wurde zuletzt etwas gehört
     pub streak: usize,
+    /// Die längste Serie überhaupt
+    #[serde(default)]
+    pub longest: usize,
+}
+
+/// Alles, was der Rückblick außer den Listen zeigt
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recap {
+    pub facts: Vec<Fact>,
+    pub activity: Vec<Span>,
+    pub habits: Habits,
+}
+
+/// Eine Zahl im Rückblick
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Fact {
+    pub label: String,
+    pub value: String,
+    pub note: String,
+}
+
+/// Wie viel an einem Tag, in einem Monat oder in einem Jahr gehört wurde
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    /// Steht unter dem Balken
+    pub short: String,
+    pub name: String,
+    pub ms: u64,
 }
 
 /// Künstler oder Album: Nummer und Name.
@@ -240,13 +268,14 @@ pub struct Page {
     pub artists: Vec<Named>,
     pub subtitle: String,
     pub image: Option<String>,
-    pub habits: Option<Habits>,
+    #[serde(default)]
+    pub recap: Option<Recap>,
     /// Abschnitte über der Titelliste
     pub before: Vec<Section>,
     pub tracks_title: String,
     pub tracks: Arc<Vec<String>>,
     /// Text neben einem Titel statt des Albums: bei Vorschlägen die eigenen Künstler, zu denen
-    /// er passt, bei Künstlern und Alben die Streams
+    /// er passt, bei Künstlern und Alben die Streams, im Rückblick wie oft er lief
     #[serde(default)]
     pub notes: HashMap<String, String>,
     /// Wird nach `tracks` weitergespielt, aber nicht angezeigt
@@ -267,7 +296,7 @@ impl Page {
             artists: Vec::new(),
             subtitle: String::new(),
             image: None,
-            habits: None,
+            recap: None,
             before: Vec::new(),
             tracks_title: String::new(),
             tracks: Arc::default(),

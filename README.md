@@ -32,7 +32,8 @@ while it sits idle.
 - **Local files**: drop your own music (MP3, M4A, FLAC, WAV, OGG, AIFF) into the window and mix it with songs from
   Spotify in playlists and the queue. Folders are watched for new songs, and `.lrc` lyrics next to a file show up too.
   Rustify never changes or deletes your files.
-- **Listening recap** that is stored only on your PC
+- **Listening recap** with your top songs, artists and albums, how they moved, when you listen, streaks and what you
+  played last. It is stored only on your PC
 - Media keys, tray icon and an offline view
 
 ## What you need

@@ -10,7 +10,7 @@ use std::{
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::{
-    model::{Daytime, Habits},
+    model::{Daytime, Habits, Period, Span},
     settings,
 };
 
@@ -31,6 +31,8 @@ pub struct Summary {
     pub plays: usize,
     /// Titelnummern und wie oft sie liefen, die häufigsten zuerst
     pub tracks: Vec<(String, usize)>,
+    /// Wie lange jeder Titel insgesamt lief
+    pub time: HashMap<String, u64>,
 }
 
 pub fn now() -> u64 {
@@ -91,9 +93,15 @@ pub fn by_track(plays: &[Play]) -> HashMap<&str, (usize, u64)> {
 
 /// Fasst alles zusammen, was seit `since` gehört wurde.
 pub fn summarize(plays: &[Play], since: u64) -> Summary {
+    summarize_between(plays, since, u64::MAX)
+}
+
+/// Wie `summarize`, aber nur bis vor `until`
+pub fn summarize_between(plays: &[Play], since: u64, until: u64) -> Summary {
     let mut summary = Summary::default();
     let mut counts: HashMap<&str, (usize, u64)> = HashMap::new();
-    for play in plays.iter().filter(|play| play.at >= since) {
+    let wanted = |play: &&Play| (since..until).contains(&play.at);
+    for play in plays.iter().filter(wanted) {
         summary.total_ms += u64::from(play.ms);
         summary.plays += 1;
         let entry = counts.entry(&play.id).or_default();
@@ -101,6 +109,10 @@ pub fn summarize(plays: &[Play], since: u64) -> Summary {
         entry.1 += u64::from(play.ms);
     }
     let mut tracks: Vec<_> = counts.into_iter().collect();
+    summary.time = tracks
+        .iter()
+        .map(|(id, (_, ms))| (id.to_string(), *ms))
+        .collect();
     // Bei gleicher Anzahl gewinnt, was länger lief.
     tracks.sort_by(|(a_id, a), (b_id, b)| b.cmp(a).then(a_id.cmp(b_id)));
     summary.tracks = tracks
@@ -144,6 +156,107 @@ pub fn at_daytime(plays: &[Play], wanted: Daytime) -> Vec<Play> {
         .collect()
 }
 
+/// "Today, 14:03", "Yesterday, 9:10" oder "24 Dec, 20:15"
+pub fn format_moment(at: u64) -> String {
+    let (then, today) = (local_time(at), local_time(now()).date());
+    let day = match (today - then.date()).whole_days() {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        _ => format!("{} {}", then.day(), short_month(then.month())),
+    };
+    format!("{day}, {}:{:02}", then.hour(), then.minute())
+}
+
+fn short_month(month: time::Month) -> String {
+    month.to_string()[..3].into()
+}
+
+/// Der Tag mit der meisten Musik
+pub fn best_day(plays: &[Play], since: u64) -> Option<(String, u64)> {
+    let mut days: HashMap<time::Date, u64> = HashMap::new();
+    for play in plays.iter().filter(|play| play.at >= since) {
+        *days.entry(started(play, local_time).date()).or_default() += u64::from(play.ms);
+    }
+    let best = days.into_iter().max_by_key(|(day, ms)| (*ms, *day))?;
+    Some((format_date(best.0), best.1))
+}
+
+/// Wie viel wann gehört wurde: je nach Zeitraum pro Tag, Monat oder Jahr
+pub fn activity(plays: &[Play], period: Period) -> Vec<Span> {
+    activity_at(plays, period, now(), local_time)
+}
+
+fn activity_at(
+    plays: &[Play],
+    period: Period,
+    now: u64,
+    local: fn(u64) -> OffsetDateTime,
+) -> Vec<Span> {
+    let today = local(now).date();
+    let first = plays.iter().map(|play| started(play, local).date()).min();
+    let first = first.unwrap_or(today).min(today);
+    let days_ago = |days| today - time::Duration::days(days);
+    let months = |date: time::Date| date.year() * 12 + i32::from(u8::from(date.month())) - 1;
+    let (start, unit) = match period {
+        Period::Week => (days_ago(6), Unit::Day),
+        Period::Month => (days_ago(27), Unit::Day),
+        Period::Year => (days_ago(334), Unit::Month),
+        Period::All if first >= days_ago(27) => (first, Unit::Day),
+        Period::All if months(today) - months(first) < 24 => (first, Unit::Month),
+        Period::All => (first, Unit::Year),
+    };
+    let place = |date: time::Date| match unit {
+        Unit::Day => date.to_julian_day() - start.to_julian_day(),
+        Unit::Month => months(date) - months(start),
+        Unit::Year => date.year() - start.year(),
+    };
+    let mut spans: Vec<Span> = (0..=place(today))
+        .map(|index| {
+            let (short, name) = match unit {
+                Unit::Day => {
+                    let day = start + time::Duration::days(index.into());
+                    let weekday = day.weekday().to_string();
+                    let short = if period == Period::Week {
+                        weekday[..3].into()
+                    } else {
+                        format!("{} {}", day.day(), short_month(day.month()))
+                    };
+                    (short, format!("{weekday}, {}", format_date(day)))
+                }
+                Unit::Month => {
+                    let month = months(start) + index;
+                    let name = time::Month::January.nth_next((month % 12) as u8);
+                    (short_month(name), format!("{name} {}", month / 12))
+                }
+                Unit::Year => {
+                    let year = (start.year() + index).to_string();
+                    (year.clone(), year)
+                }
+            };
+            Span { short, name, ms: 0 }
+        })
+        .collect();
+    for play in plays {
+        let place = usize::try_from(place(started(play, local).date()));
+        if let Some(span) = place.ok().and_then(|place| spans.get_mut(place)) {
+            span.ms += u64::from(play.ms);
+        }
+    }
+    spans
+}
+
+#[derive(Clone, Copy)]
+enum Unit {
+    Day,
+    Month,
+    Year,
+}
+
+/// Eingetragen wird am Ende des Titels, gezählt wird ab dem Anfang.
+fn started(play: &Play, local: fn(u64) -> OffsetDateTime) -> OffsetDateTime {
+    local(play.at.saturating_sub(u64::from(play.ms) / 1000))
+}
+
 pub fn habits(plays: &[Play], since: u64) -> Habits {
     habits_at(plays, since, now(), local_time)
 }
@@ -152,8 +265,7 @@ fn habits_at(plays: &[Play], since: u64, now: u64, local: fn(u64) -> OffsetDateT
     let mut habits = Habits::default();
     let mut days = HashSet::new();
     for play in plays {
-        // Eingetragen wird am Ende des Titels, gezählt wird ab dem Anfang.
-        let time = local(play.at.saturating_sub(u64::from(play.ms) / 1000));
+        let time = started(play, local);
         days.insert(time.to_julian_day());
         if play.at >= since {
             habits.hours[usize::from(time.hour())] += u64::from(play.ms);
@@ -171,6 +283,13 @@ fn habits_at(plays: &[Play], since: u64, now: u64, local: fn(u64) -> OffsetDateT
     habits.streak = (0..)
         .take_while(|back| days.contains(&(last - back)))
         .count();
+    let mut days: Vec<i32> = days.into_iter().collect();
+    days.sort_unstable();
+    habits.longest = days
+        .chunk_by(|day, next| day + 1 == *next)
+        .map(<[i32]>::len)
+        .max()
+        .unwrap_or(0);
     habits
 }
 
@@ -207,9 +326,36 @@ mod tests {
             (0, 60_000, 90_000)
         );
         assert_eq!(habits.weekdays, [60_000, 90_000, 0, 0, 0, 0, 0]);
-        assert_eq!(habits.streak, 3);
+        assert_eq!((habits.streak, habits.longest), (3, 3));
         assert_eq!(habits_at(&plays, 0, 14 * DAY, utc).streak, 0);
         assert_eq!(habits_at(&[], 0, DAY, utc), Habits::default());
+    }
+
+    #[test]
+    fn shows_when_music_was_played() {
+        const DAY: u64 = 24 * 60 * 60;
+        let utc = |at: u64| OffsetDateTime::from_unix_timestamp(at as i64).unwrap();
+        let play = |day: u64| Play {
+            at: day * DAY + 40_000,
+            id: "a".into(),
+            ms: 60_000,
+        };
+        let now = 800 * DAY; // 11. März 1972
+        let plays = [play(1), play(790), play(799), play(800)];
+        let week = activity_at(&plays, Period::Week, now, utc);
+        assert_eq!(week.len(), 7);
+        assert_eq!((week[5].ms, week[6].ms), (60_000, 60_000));
+        assert_eq!(week[6].name, "Saturday, 11 Mar 1972");
+        assert_eq!(activity_at(&plays, Period::Month, now, utc).len(), 28);
+        let year = activity_at(&plays, Period::Year, now, utc);
+        assert_eq!((year.len(), year[11].ms), (12, 180_000));
+        assert_eq!((&*year[0].name, &*year[11].short), ("April 1971", "Mar"));
+        // Bei "All time" kommt es darauf an, wie weit der Verlauf zurückreicht.
+        let count = |plays: &[Play]| activity_at(plays, Period::All, now, utc).len();
+        assert_eq!(count(&plays), 3);
+        assert_eq!(count(&plays[1..]), 11);
+        assert_eq!(count(&[play(700), play(800)]), 4);
+        assert_eq!(count(&[]), 1);
     }
 
     #[test]

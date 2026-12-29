@@ -10,7 +10,6 @@ pub enum Icon {
     Home,
     Compass,
     Person,
-    Record,
     Heart,
     /// Noch ohne Herz: nur der Umriss
     HeartEmpty,
@@ -174,13 +173,6 @@ impl Icon {
                 bar(3.4, 16.2, 4.8, 5.4),
                 bar(9.6, 14.2, 4.8, 7.4),
                 bar(15.8, 16.2, 4.8, 5.4),
-            ],
-            Self::Record => vec![
-                disc(12.0, 12.0, 9.8),
-                cut(disc(12.0, 12.0, 4.4)),
-                disc(12.0, 12.0, 2.2),
-                cut(line(&[[17.0, 7.0], [20.5, 3.5]], 1.6)),
-                cut(line(&[[7.0, 17.0], [3.5, 20.5]], 1.6)),
             ],
             Self::Play => vec![area(&[[6.9, 4.2], [19.6, 12.0], [6.9, 19.8]])],
             Self::Pause => vec![bar(5.4, 3.6, 4.8, 16.8), bar(13.8, 3.6, 4.8, 16.8)],
@@ -402,11 +394,10 @@ fn to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 32] = [
+    const ALL: [Icon; 31] = [
         Icon::Home,
         Icon::Compass,
         Icon::Person,
-        Icon::Record,
         Icon::Heart,
         Icon::HeartEmpty,
         Icon::Chart,
